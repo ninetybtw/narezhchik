@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, db, live, media, render, rules, tasks
+from . import config, db, live, llm, media, render, rules, tasks
 
 REASONS = {"skuchno": "Скучно", "neponyatno": "Непонятно без контекста", "otrezok": "Не тот отрезок", "povtor": "Повтор", "nelzya": "Нельзя публиковать"}
 STREAMER = {"name": "", "url": "", "description": "", "ne_brat": "", "face": None, "ads": [], "words": [], "ignore_chat": [], "template": None,
@@ -178,7 +178,8 @@ def doctor() -> list[dict]:
     add(free >= live.STOP_GB, "Место на диске", f"Свободно {free:.0f} ГБ" + ("" if free >= live.WARN_GB else ", для записи эфиров лучше от 50"))
     add(True if importlib.util.find_spec("streamlink") else False, "Запись эфиров", "Streamlink установлен" if importlib.util.find_spec("streamlink") else "Нет Streamlink, запусти start ещё раз")
     add(True if tasks.twitch_tool() else None, "Чат записей Twitch", "TwitchDownloader найден" if tasks.twitch_tool() else "Не обязательно: положи TwitchDownloaderCLI в папку data/bin")
-    add(True if db.setting("anthropic_key") else None, "Claude", "Ключ сохранён" if db.setting("anthropic_key") else "Не обязательно: ключ не вписан")
+    who = [llm.PROVIDERS[p]["name"] for p in llm.PROVIDERS if llm.connected(p)]
+    add(True if who else None, "Нейросети", "Подключены: " + ", ".join(who) if who else "Не обязательно: ключей нет")
     add(True if db.setting("tg_chat") else None, "Telegram", "Подключён" if db.setting("tg_chat") else "Не обязательно: не подключён")
     add(sys.version_info >= (3, 10), "Python", sys.version.split()[0])
     return out

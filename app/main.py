@@ -14,12 +14,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import banners, brain, captions, chat, config, db, desk, faces, fon, jobs, live, media, notify, overlays, profanity, render, rules, story, tasks, transcribe
+from . import banners, brain, captions, chat, config, db, desk, faces, film, fon, jobs, live, llm, media, music, notify, overlays, profanity, render, rules, senses, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
 SECRET_KEYS = ("google_client_id", "google_client_secret", "tiktok_client_key", "tiktok_client_secret", "fb_app_id",
-               "fb_app_secret", "anthropic_key", "tg_token")
+               "fb_app_secret", "anthropic_key", "openai_key", "xai_key", "tg_token")
 _oauth: dict[str, dict] = {}
 
 
@@ -93,7 +93,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created", "parent", "streamer", "live")
+            "url", "created", "parent", "streamer", "live", "kind")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -101,10 +101,10 @@ def sources():
 
 
 @app.put("/api/sources/upload")
-async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = ""):
+async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = "", kind: str = "stream"):
     title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
     s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe,
-                              "streamer": known_streamer(streamer)})
+                              "streamer": known_streamer(streamer), "kind": "film" if kind == "film" else "stream"})
     folder = tasks.src_dir(s["id"])
     folder.mkdir(parents=True)
     try:
@@ -134,7 +134,8 @@ def url_source(body: dict = Body()):
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
     s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
                               "want_text": bool(body.get("transcribe")),
-                              "want_chat": bool(body.get("chat")), "streamer": who})
+                              "want_chat": bool(body.get("chat")), "streamer": who,
+                              "kind": "film" if body.get("kind") == "film" else "stream"})
     tasks.src_dir(s["id"]).mkdir(parents=True)
     jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")), chat=bool(body.get("chat")))
     return s
@@ -201,10 +202,19 @@ def known_streamer(id) -> str | None:
 
 @app.patch("/api/sources/{id}")
 def patch_source(id: str, body: dict = Body()):
-    need("sources", id)
+    s = need("sources", id)
     ch = {}
     if "streamer" in body:
         ch["streamer"] = known_streamer(body["streamer"])
+    if body.get("kind") in ("film", "stream") and body["kind"] != (s.get("kind") or "stream") and s["status"] == "ready" and not s.get("story"):
+        ch["kind"] = body["kind"]
+        if body["kind"] == "film" and not tasks.seen_through(id):
+            ch["status"] = "analyzing"
+        db.update("sources", id, **ch)
+        if ch.get("status"):
+            jobs.add("film", id, f"Сцены: {s['title']}")
+        else:
+            ch["moments"] = tasks.find(id, s["duration"], *((12, 25, 60) if body["kind"] == "film" else ()))
     if str(body.get("title") or "").strip():
         ch["title"] = str(body["title"]).strip()[:160]
     return db.update("sources", id, **ch)
@@ -276,19 +286,19 @@ async def upload_chat(req: Request, id: str):
 def judge(id: str):
     s = need("sources", id)
     if s.get("transcript") != "ready":
-        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+        raise HTTPException(400, "Сначала распознай речь: без текста оценка будет гаданием")
     if not s.get("moments"):
         raise HTTPException(400, "Сначала найди моменты")
     if not s.get("judging"):
         db.update("sources", id, judging=True, judge_error=None)
-        jobs.add("judge", id, f"Claude: {s['title']}")
+        jobs.add("judge", id, f"Оценка: {s['title']}")
 
 
 @app.post("/api/sources/{id}/story/suggest")
 def suggest_story(id: str):
     s = need("sources", id)
     if s.get("transcript") != "ready":
-        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+        raise HTTPException(400, "Сначала распознай речь: историю ищем по словам")
     if len(s.get("moments") or []) < 2:
         raise HTTPException(400, "Для истории нужно хотя бы два момента")
     return brain.find_story(s["moments"], tasks.words_of(id), tasks.lagged_chat(s), s["duration"], s["title"])
@@ -456,6 +466,7 @@ def apply_style(id: str):
         st = render.merge(render.DEFAULTS, c["settings"])
         own = render.merge(render.DEFAULTS, o["settings"])
         st["captions"]["chunks"], st["hook"]["text"] = own["captions"]["chunks"], own["hook"]["text"]
+        st["follow"], st["music"]["start"] = own["follow"], own["music"]["start"] if own["music"]["id"] == st["music"]["id"] else st["music"]["start"]
         if st["fon"]["id"] == own["fon"]["id"]:
             st["fon"]["start"] = own["fon"]["start"]
         db.update("clips", o["id"], settings=st, status="draft", error=None)
@@ -501,10 +512,14 @@ def clip_ideas(id: str):
     words = [w for w in tasks.words_of(s["id"]) if not w.get("x")]
     inside = [w for w in words if w["e"] > c["start"] and w["s"] < c["end"]]
     if not inside:
-        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+        raise HTTPException(400, "Сначала распознай речь: историю ищем по словам")
     before = " ".join(w["w"] for w in words if c["start"] - 60 <= w["s"] < c["start"])
     msgs = [m for m in tasks.lagged_chat(s) if c["start"] <= m["t"] <= c["end"] + 5]
-    return brain.titles(inside, before, msgs, s["title"])
+    who = tasks.streamer_of(s)
+    sheet = None
+    if db.setting("ai_eyes", True) and tasks.src_file(s).exists():
+        sheet = senses.frames(tasks.src_file(s), {**c, "peak": c["start"] + tasks.loud_peak(c)}, who.get("face"), s["duration"])
+    return brain.titles(inside, before, msgs, who.get("name") or s["title"], sheet, s.get("kind") or "stream")
 
 
 @app.post("/api/check")
@@ -528,7 +543,8 @@ def check(body: dict = Body()):
         out.append({"ok": False, "text": f"Программа стримера {tasks.streamer_of(src)['name']} не платит за ролики с чужой рекламой"})
     if src and st["profile"] and desk.sent_before(src["id"], clip, st["profile"], str(body.get("id") or "")):
         out.append({"ok": False, "text": "Этот момент уже отдавали этому заказчику"})
-    return {"punches": tasks.punches({**clip, "source_id": src["id"]}) if src and st["punch"]["on"] else [], "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
+    return {"punches": tasks.punches({**clip, "source_id": src["id"]}, pause) if src and st["punch"]["on"] else [],
+            "peak": tasks.loud_peak({**clip, "source_id": src["id"]}) if src else 0, "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
             "solid": tasks.solid_of(b, st)[0]}
 
 
@@ -541,6 +557,18 @@ def copy_clip(id: str, body: dict = Body()):
     st["profile"] = p["id"] if p else None
     return db.insert("clips", {"source_id": c["source_id"], "title": f"{c['title']}, {p['name'] if p else 'копия'}"[:160], "start": c["start"], "end": c["end"],
                                "settings": st, "status": "draft", "description": c.get("description", "")})
+
+
+@app.post("/api/clips/{id}/follow")
+def follow_face(id: str):
+    """Для каждого плана находит, где лицо, чтобы вертикальный кадр держал героя."""
+    c = need("clips", id)
+    s = need("sources", c["source_id"])
+    path = tasks.src_file(s)
+    if not path.exists():
+        raise HTTPException(400, "Исходник стёрт с диска")
+    cut = tasks.cuts_of(s["id"]) or film.cuts(path, c["end"] - c["start"], start=c["start"])
+    return {"follow": film.follow(path, c["start"], c["end"], cut)}
 
 
 @app.post("/api/clips/{id}/export")
@@ -720,6 +748,47 @@ def sfx_media(id: str):
     return FileResponse(config.SFX / need("sfx", id)["file"])
 
 
+# ---------- музыка ----------
+@app.get("/api/music")
+def music_list():
+    return db.all("music")[::-1]
+
+
+@app.put("/api/music/upload")
+async def upload_music(req: Request, name: str):
+    title, ext = split_name(name, {".mp3", ".wav", ".ogg", ".m4a", ".flac"})
+    file = f"{secrets.token_hex(6)}{ext}"
+    path = config.MUSIC / file
+    await save_body(req, path)
+    n = len(media.loudness(path)) * media.HOP
+    if n < 5:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "Это не похоже на трек: в нём меньше пяти секунд звука")
+    return db.insert("music", {"name": title, "file": file, "duration": round(n, 2), **music.analyse(path, n)})
+
+
+@app.delete("/api/music/{id}")
+def delete_music(id: str):
+    m = need("music", id)
+    db.delete("music", id)
+    (config.MUSIC / m["file"]).unlink(missing_ok=True)
+
+
+@app.get("/media/music/{id}")
+def music_media(id: str):
+    return FileResponse(config.MUSIC / need("music", id)["file"])
+
+
+# ---------- нейросети ----------
+@app.post("/api/ai/{provider}/test")
+def test_ai(provider: str):
+    if provider not in llm.PROVIDERS:
+        raise HTTPException(404)
+    if not llm.connected(provider):
+        raise HTTPException(400, "Сначала сохрани ключ")
+    return {"text": llm.test(provider)}
+
+
 # ---------- стримеры ----------
 @app.get("/api/streamers")
 def streamers():
@@ -862,7 +931,7 @@ def template_list():
 
 def frameless(settings: dict) -> dict:
     """Рамки вебки и чужой рекламы у каждой записи свои: в шаблон они не входят."""
-    return render.merge(render.DEFAULTS, {**settings, "ads": [], "split": {**settings.get("split", {}), "face": render.DEFAULTS["split"]["face"]}})
+    return render.merge(render.DEFAULTS, {**settings, "ads": [], "follow": [], "split": {**settings.get("split", {}), "face": render.DEFAULTS["split"]["face"]}})
 
 
 @app.post("/api/templates")
@@ -885,9 +954,8 @@ def meta():
             "judge_rules": db.setting("judge_rules", ""), "threshold": db.setting("threshold", 60), "reasons": desk.REASONS,
             "rubrics": db.setting("rubrics", story.RUBRICS), "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
             "punch": render.PUNCH, "twitch_tool": bool(tasks.twitch_tool()),
-            "claude": {"models": {k: v[0] for k, v in brain.MODELS.items()}, "model": db.setting("claude_model", "claude-opus-5-6"),
-                       "spent": db.setting("claude_spent", 0)}, "models": transcribe.MODELS, "safe": rules.SAFE,
-            "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
+            "ai": llm.state(), "punch_beat": render.BEAT,
+            "models": transcribe.MODELS, "safe": rules.SAFE, "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
             "keys": {k: bool(db.setting(k)) for k in SECRET_KEYS}, "redirects": {p: redirect_uri(p) for p in ("yt", "tt")}}
 
 
@@ -898,8 +966,18 @@ def save_settings(body: dict = Body()):
             db.set_setting(k, str(body[k]).strip())
     if body.get("whisper_model") in transcribe.MODELS:
         db.set_setting("whisper_model", body["whisper_model"])
-    if body.get("claude_model") in brain.MODELS:
-        db.set_setting("claude_model", body["claude_model"])
+    for p, c in (body.get("ai") or {}).items():
+        if p in llm.PROVIDERS:
+            lim = c.get("limit")
+            llm.save_config(p, **({"model": c["model"]} if c.get("model") in llm.PROVIDERS[p]["models"] else {}),
+                            **({"on": bool(c["on"])} if "on" in c else {}), **({"limit": max(0.0, float(lim)) or None if lim else None} if "limit" in c else {}))
+    if body.get("ai_mode") in llm.MODES:
+        db.set_setting("ai_mode", body["ai_mode"])
+    if isinstance(body.get("ai_tasks"), dict):
+        db.set_setting("ai_tasks", {t: p for t, p in body["ai_tasks"].items() if t in llm.TASKS and p in llm.PROVIDERS})
+    for k in ("ai_eyes", "ai_ears"):
+        if k in body:
+            db.set_setting(k, bool(body[k]))
     if "threshold" in body:
         db.set_setting("threshold", max(0, min(100, int(body["threshold"]))))
     if "keep_days" in body:

@@ -12,7 +12,7 @@ const LAYOUTS = { blur: 'Размытый фон', crop: 'На весь экра
 export async function editor(root, id, meta, clipId) {
   let src = await api('GET', `/api/sources/${id}`);
   let banners = await api('GET', '/api/banners'), templates = await api('GET', '/api/templates');
-  let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready'), sfx = await api('GET', '/api/sfx'), people = await api('GET', '/api/streamers'), vary = localStorage.vary === '1';
+  let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready'), sfx = await api('GET', '/api/sfx'), songs = await api('GET', '/api/music'), people = await api('GET', '/api/streamers'), vary = localStorage.vary === '1';
   await fontsReady;
   let clip = null, peeked = null, building = null, tab = 'frame', checks = { checks: [], windows: [] }, picked = new Set(src.moments.map((_, i) => i));
   let len = { min_len: 20, max_len: 45, count: 10 }, zoomWave = [];
@@ -27,7 +27,8 @@ export async function editor(root, id, meta, clipId) {
   const right = h('section', { class: 'right' }, el.bar, el.tabs, el.panel);
 
   fill(root, video,
-    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration)), !src.story && h('label', { class: 'who' }, 'Стример ', h('select', { onchange: act(async e => { await api('PATCH', `/api/sources/${id}`, { streamer: e.target.value || null }); await reload(true); }) }, h('option', { value: '' }, 'не указан'), people.map(x => h('option', { value: x.id, selected: x.id === src.streamer }, x.name))))),
+    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration)), !src.story && h('label', { class: 'who' }, 'Это ', h('select', { onchange: act(async e => { const film = e.target.value === 'film'; const x = await api('PATCH', `/api/sources/${id}`, { kind: e.target.value }); src.kind = x.kind; if (x.status !== 'ready') { toast('Ищу сцены, это видно в задачах'); dispatchEvent(new Event('jobs')); location.hash = '#/'; } else { toast(film ? 'Моменты теперь по сценам и репликам' : 'Моменты теперь как для стрима'); await reload(); } }) }, [['stream', 'стрим'], ['film', 'фильм, сериал']].map(([k, t]) => h('option', { value: k, selected: k === (src.kind || 'stream') }, t)))),
+      !src.story && src.kind !== 'film' && h('label', { class: 'who' }, 'Стример ', h('select', { onchange: act(async e => { await api('PATCH', `/api/sources/${id}`, { streamer: e.target.value || null }); await reload(true); }) }, h('option', { value: '' }, 'не указан'), people.map(x => h('option', { value: x.id, selected: x.id === src.streamer }, x.name))))),
     h('div', { class: 'tape-wrap' }, el.tape),
     h('div', { class: 'work' }, h('div', { class: 'side' }, el.left, el.checks), stageBox, right));
 
@@ -39,7 +40,7 @@ export async function editor(root, id, meta, clipId) {
       playBtn.textContent = stage.playing ? 'Пауза' : 'Смотреть'; drawTape(); drawZoom(); },
   });
 
-  stage.punchCfg = meta.punch;
+  stage.punchCfg = meta.punch; stage.beatCfg = meta.punch_beat;
   // ---------- сохранение ----------
   const save = debounce(async () => {
     const c = clip, body = { settings: { ...c.settings, captions: { ...c.settings.captions } } };
@@ -65,6 +66,7 @@ export async function editor(root, id, meta, clipId) {
     stage.setClip(c);
     stage.setBanner(banners.find(b => b.id === c.settings.banner.id) || null);
     stage.setFon(fons.find(f => f.id === c.settings.fon.id) || null);
+    stage.setSong(songs.find(m => m.id === c.settings.music.id) || null);
     seek.max = stage.length;
     safeZone(); lock(); list(); bar(); tabs(); trim(); loadZoom(); check();
     stage.chunks = await api('GET', `/api/clips/${c.id}/captions`);
@@ -167,7 +169,7 @@ export async function editor(root, id, meta, clipId) {
     if (peeked === m) return stage.toggle();
     peeked = m; clip = null;
     stageBox.classList.remove('empty'); el.trim.hidden = true; right.classList.add('empty'); el.checks.hidden = true;
-    stage.setBanner(null); stage.pause = null; stage.windows = []; stage.overlays = []; stage.chunks = [];
+    stage.setBanner(null); stage.setSong(null); stage.pause = null; stage.windows = []; stage.overlays = []; stage.chunks = [];
     stage.setClip({ start: m.start, end: m.end, settings: merge(meta.defaults, {}) });
     stage.toggle();
   }
@@ -233,19 +235,19 @@ export async function editor(root, id, meta, clipId) {
       try { const x = await api('PUT', `/api/sources/${id}/chat`, chatIn.files[0]); toast(`Чат загружен: ${plural(x.count, 'сообщение', 'сообщения', 'сообщений')}`); await reload(); } catch (e) { toast(e.message, true); } } });
     const how = ['громкости', src.transcript === 'ready' && 'речи', src.chat && 'реакциям чата'].filter(Boolean);
     return [h('h2', {}, 'Яркие моменты'),
-      h('p', { class: 'mute' }, src.has_audio || src.chat ? `Нашли по ${how.join(how.length > 2 ? ', ' : ' и ')}.` : 'В видео нет звука, поэтому куски взяты подряд.'),
+      h('p', { class: 'mute' }, src.kind === 'film' ? 'Нашли по сценам: плотный диалог, быстрый монтаж, острые реплики.' : src.has_audio || src.chat ? `Нашли по ${how.join(how.length > 2 ? ', ' : ' и ')}.` : 'В видео нет звука, поэтому куски взяты подряд.'),
       h('div', { class: 'items', id: 'moments' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
         h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
         h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`), m.why?.length ? h('span', { class: 'why' }, m.why.join(', ')) : null,
-          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь картинку: из текста не видно, что случилось')),
-        h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100`, style: `--v:${m.score}%` }),
+          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.split && h('small', { class: 'warnt' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
+        h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100${m.by ? `, оценил ${m.by}` : ''}`, style: `--v:${m.score}%` }),
         h('select', { class: 'drop-why', 'aria-label': 'Отбросить момент', title: 'Отбросить (X)', onchange: act(async e => { await dropMoment(m, e.target.value); }) }, h('option', { value: '' }, '✕'), Object.entries(meta.reasons).map(([k, t]) => h('option', { value: k }, t)))))),
       src.moments.length ? h('p', { class: 'mute keys' }, 'Клавиши: стрелки — выбрать, пробел — смотреть, A — взять или снять, X — отбросить') : null,
       peeked && h('div', { class: 'row nudge' }, [['start', 'Начало'], ['end', 'Конец']].map(([k, t]) => h('span', {}, t, [-.5, .5].map(d => h('button', { onclick: () => nudge(k, d) }, d < 0 ? '−0,5' : '+0,5'))))),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: vary, onchange: e => { vary = e.target.checked; localStorage.vary = vary ? '1' : '0'; e.target.blur(); } }), 'Разный стиль у каждого ролика'),
       h('button', { class: 'main', disabled: !n, onclick: act(() => create([...picked].sort((a, b) => a - b).map(i => src.moments[i]))) }, n ? `Создать ${plural(n, 'ролик', 'ролика', 'роликов')}` : 'Отметь моменты'),
       n > 1 && h('button', { onclick: () => build() }, 'Склеить в историю'),
-      src.transcript === 'ready' && h('button', { disabled: src.judging, onclick: act(async () => { await api('POST', `/api/sources/${id}/judge`); src.judging = true; dispatchEvent(new Event('jobs')); list(); }) }, src.judging ? 'Claude читает…' : 'Оценить с Claude'),
+      src.transcript === 'ready' && h('button', { disabled: src.judging, title: 'Смотрят кадры, слушают звук, читают речь и чат', onclick: act(async () => { await api('POST', `/api/sources/${id}/judge`); src.judging = true; dispatchEvent(new Event('jobs')); list(); }) }, src.judging ? 'Нейросети смотрят…' : 'Оценить нейросетями'),
       src.judge_error && h('p', { class: 'err' }, src.judge_error),
       finder(),
       h('label', { class: 'btn quietish' }, src.chat ? `Чат: ${plural(src.chat, 'сообщение', 'сообщения', 'сообщений')}, заменить` : 'Добавить чат стрима', chatIn),
@@ -292,7 +294,7 @@ export async function editor(root, id, meta, clipId) {
         clip.error ? h('p', { class: 'err' }, clip.error) : '');
     }
   }
-  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', style: 'Шаблоны' };
+  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', music: 'Музыка', style: 'Стиль' };
   function tabs() {
     fill(el.tabs, ...Object.entries(TABS).map(([k, n]) => h('button', { role: 'tab', 'aria-selected': String(k === tab), onclick: () => { tab = k; tabs(); } }, n)));
     panel();
@@ -318,7 +320,11 @@ export async function editor(root, id, meta, clipId) {
         ['split', 'fon', 'cam'].includes(s.layout) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true),
           h('div', { class: 'row' }, !src.story && h('button', { onclick: act(async () => { const c = clip, top = s.layout === 'cam' ? 1 : s.split.ratio, x = await api('POST', `/api/sources/${id}/face`, { aspect: 1080 / (1920 * top) }); if (c !== clip) return; s.split.face = x.face; touched(); panel(); }) }, 'Найти лицо'), remember({ face: s.split.face }))],
         ['split', 'fon'].includes(s.layout) && [range('Высота вебки', s.split, 'ratio', .2, .7, .01, pct), choice({ top: 'Вебка сверху', bottom: 'Вебка снизу' }, s.split, 'pos')],
-        (s.layout === 'crop' || s.layout === 'split' || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
+        s.layout === 'crop' && [range('Приближение', s, 'zoom', 1, 2.5, .01, v => '×' + v.toFixed(2)),
+          src.inner < 1 && h('button', { onclick: () => { s.zoom = Math.ceil(100 / src.inner) / 100; touched(); panel(); } }, 'Убрать чёрные полосы'),
+          h('button', { onclick: act(async () => { const c = clip, x = await api('POST', `/api/clips/${c.id}/follow`); if (c !== clip) return; s.follow = x.follow; touched(); panel(); toast(x.follow.length > 1 ? `Кадр будет держать героя: ${plural(x.follow.length, 'план', 'плана', 'планов')}` : 'Герой всё время в одном месте'); }) }, s.follow.length ? 'Найти героя заново' : 'Держать героя в кадре'),
+          s.follow.length ? h('button', { class: 'quiet', onclick: () => { s.follow = []; touched(); panel(); } }, 'Двигать кадр вручную') : null],
+        ((s.layout === 'crop' && !s.follow.length) || s.layout === 'split' || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
         !src.story && h('details', { open: s.ads.length > 0 }, h('summary', {}, s.ads.length ? `Чужая реклама закрыта: ${s.ads.length}` : 'Закрыть чужую рекламу'),
           h('p', { class: 'mute' }, 'Обведи баннеры, которые висят на записи: в ролике они будут размыты.'), rects(s.ads, false),
           s.ads.length ? remember({ ads: s.ads }) : null, s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
@@ -333,6 +339,7 @@ export async function editor(root, id, meta, clipId) {
       banner: () => bannerPanel(s.banner),
       captions: () => captionsPanel(s.captions),
       hook: hookPanel,
+      music: musicPanel,
       style: stylePanel,
     };
     fill(el.panel, profileRow(), ...P[tab]().flat(9).filter(Boolean));
@@ -454,9 +461,22 @@ export async function editor(root, id, meta, clipId) {
         if (c !== clip) return;
         fill(ideas, x.variants.map(v => h('button', { class: 'idea', onclick: () => { o.text = area.value = v.text; touched(); } }, v.text.replaceAll('*', ''), h('small', { class: v.ok ? '' : 'warnt' }, v.ok ? `В речи: «${v.proof}»` : 'Проверь сам: этого нет в речи'))),
           h('button', { class: 'idea', onclick: act(async () => { c.description = [x.caption, x.hashtags.join(' ')].filter(Boolean).join('\n\n'); await api('PATCH', `/api/clips/${c.id}`, { description: c.description }); toast('Описание сохранено, оно ждёт на странице публикации'); }) }, 'Взять описание для поста', h('small', {}, `${x.caption} ${x.hashtags.join(' ')}`)));
-      }) }, 'Придумать с Claude'), ideas,
+      }) }, 'Придумать нейросетью'), ideas,
       ...textStyle(o), range('Сколько секунд держать', o, 'dur', 0, 20, .5, v => v ? v + ' сек' : 'весь ролик')];
   }
+
+  function musicPanel() {
+    const o = S().music, song = stage.song;
+    if (!songs.length) return [h('p', {}, 'Треков пока нет. ', h('a', { href: '#/banners' }, 'Загрузить'), ' можно в «Материалах».'), rightsNote()];
+    const place = m => { o.start = Math.max(0, Math.min((m.drop || 0) - (checks.peak || 0), Math.max(0, m.duration - stage.length))); };
+    return [h('label', { class: 'field' }, h('span', {}, 'Трек'), h('select', { onchange: e => { const m = songs.find(x => x.id === e.target.value) || null; o.id = m?.id || null; stage.setSong(m); if (m) place(m); touched(); panel(); } }, h('option', { value: '' }, 'Без музыки'), songs.map(m => h('option', { value: m.id, selected: m.id === o.id }, `${m.name}${m.bpm ? `, ${Math.round(m.bpm)} уд/мин` : ''}`)))),
+      song && [range('С какого места трека', o, 'start', 0, Math.max(1, Math.floor(song.duration - 1)), .1, v => time(v, true)),
+        h('button', { onclick: () => { place(song); touched(); panel(); } }, 'Самое сильное место — на пик ролика'),
+        range('Громкость музыки', o, 'volume', 0, 1.5, .05, pct),
+        toggle('Приглушать музыку, когда говорят', o, 'duck'), toggle('Только музыка, без звука видео', o, 'only', panel),
+        song.beats?.length ? toggle('Толчки кадра в такт', o, 'beat', () => { if (o.beat) S().punch.on = true; }) : h('p', { class: 'mute' }, 'Ровного ритма в треке не нашлось.')], rightsNote()];
+  }
+  const rightsNote = () => h('p', { class: 'mute' }, 'Чужие треки соцсети узнают сами: звук отключат или пришлют страйк. Популярный трек надёжнее добавить из библиотеки TikTok или Instagram при публикации. Свой, купленный или свободный можно класть сюда.');
 
   function pickFon(f, start) {
     const o = S().fon;
@@ -499,6 +519,7 @@ export async function editor(root, id, meta, clipId) {
     stage.setBanner(banners.find(b => b.id === next.banner.id) || null); if (!stage.banner) next.banner.id = null;
     if (next.layout === 'fon' && !next.fon.id && fons[0]) next.fon.id = fons[0].id;
     stage.setFon(fons.find(f => f.id === next.fon.id) || null); if (!stage.fon) next.fon.id = null;
+    next.follow = own.follow; stage.setSong(songs.find(m => m.id === next.music.id) || null); if (!stage.song) next.music.id = null;
     if (next.captions.on && src.transcript !== 'ready') next.captions.on = false;
     safeZone(); touched();
     if (['split', 'fon', 'cam'].includes(next.layout) && blankFace(next.split.face)) { tab = 'frame'; tabs(); toast('Теперь обведи вебку на кадре справа'); } else panel();
@@ -521,9 +542,9 @@ export async function editor(root, id, meta, clipId) {
     const fresh = await api('GET', `/api/sources/${id}`);
     const cap = src.transcript !== fresh.transcript;
     for (const c of fresh.clips) { const mine = src.clips.find(k => k.id === c.id); if (mine) Object.assign(mine, { status: c.status, error: c.error, clean: c.clean, ...(mine === clip ? {} : { settings: c.settings }) }); else src.clips.push(c); }
-    const judged = src.judging && !fresh.judging;
+    const judged = src.judging && !fresh.judging; src.inner = fresh.inner;
     src.judging = fresh.judging; src.judge_error = fresh.judge_error; src.chat = fresh.chat;
-    if (judged) { src.moments = fresh.moments; picked = new Set(src.moments.flatMap((m, i) => m.score >= bar60() && !m.reject ? [i] : [])); if (!fresh.judge_error) toast(`Claude оценил моменты: отмечены те, где ${bar60()} баллов и больше`); drawTape(); }
+    if (judged) { src.moments = fresh.moments; picked = new Set(src.moments.flatMap((m, i) => m.score >= bar60() && !m.reject ? [i] : [])); if (!fresh.judge_error) toast(`Моменты оценены: отмечены те, где ${bar60()} баллов и больше`); drawTape(); }
     if (!src.clips.length && cap) { src.moments = fresh.moments; picked = new Set(src.moments.map((_, i) => i)); }
     src.transcript = fresh.transcript; src.transcript_error = fresh.transcript_error;
     list(); bar(); lock();

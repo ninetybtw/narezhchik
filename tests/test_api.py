@@ -149,3 +149,11 @@ def test_clips_from_old_versions_still_open(api, src):
     ok(api.post("/api/render", json={"ids": [c["id"]]}))
     drain()
     assert db.get("clips", c["id"])["status"] == "done"
+
+
+def test_meta_has_everything_the_page_reads(api):
+    import re
+    from pathlib import Path
+    code = "".join(p.read_text("utf-8") for p in (Path(__file__).parent.parent / "app/static").glob("*.js"))
+    want = set(re.findall(r"\bmeta\.(\w+)", code)) - {"tg"}
+    assert want <= set(ok(api.get("/api/meta"))), want - set(ok(api.get("/api/meta")))

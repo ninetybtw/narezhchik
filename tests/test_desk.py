@@ -136,7 +136,7 @@ def test_telegram(api, monkeypatch):  # noqa: F811
 
 def test_doctor_and_storage(api):  # noqa: F811
     d = {x["name"]: x["ok"] for x in ok(api.get("/api/doctor"))}
-    assert d["Сборка роликов"] and d["Эффекты"] and d["Запись эфиров"] and d["Claude"] is None
+    assert d["Сборка роликов"] and d["Эффекты"] and d["Запись эфиров"] and d["Нейросети"] is None
     assert ok(api.get("/api/storage"))["free"] > 0
 
 

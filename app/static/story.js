@@ -42,7 +42,7 @@ export function storyForm({ spec, title, parent, candidates, edit, submit, sugge
       parts = r.story.parts.map(p => ({ ...p, card: '', on: true, label: '' })); peak = r.story.peak; pts = r.story.counter?.points || [];
       label.value = r.story.counter?.label || ''; unit.value = r.story.counter?.unit || ''; question.value = r.story.question; name.value = r.story.title;
       fill(note, h('p', { class: 'warn' }, [r.reason, ...(r.notes || []), 'Проверь факты и числа по записи.'].join(' '))); draw();
-    }) }, 'Найти историю с Claude'), note, rows, sum,
+    }) }, 'Найти историю нейросетью'), note, rows, sum,
     flag('teaser', 'Начать с финала'), flag('cards', 'Плашки со временем'), flag('replay', 'Замедленный повтор в конце'), flag('chat', parent.chat ? 'Сообщения чата в развязке' : 'Сообщения чата (чат не загружен)'),
     h('label', { class: 'field' }, h('span', {}, 'Вопрос зрителю в конце'), question),
     h('details', { open: pts.length > 0 }, h('summary', {}, 'Счётчик: баланс, проигрыш, смерти'), h('p', { class: 'mute' }, 'Впиши время на записи и число, которое назвал стример. Между ними счётчик пробежит сам.'),

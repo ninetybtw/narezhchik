@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import banners, brain, captions, chat, config, db, fon, jobs, live, media, notify, render, rules, sounds, story, transcribe
+from . import banners, brain, captions, chat, config, db, faces, film, fon, jobs, live, llm, media, music, notify, render, rules, senses, sounds, story, transcribe
 from .publish import PLATFORMS
 
 MISSED_AFTER = 2 * 3600
@@ -57,8 +57,49 @@ def sounds_of(id: str) -> np.ndarray:
     return np.load(p) if p.exists() else np.zeros((0, 2), np.float32)
 
 
-def punches(clip: dict) -> list[float]:
-    """Где приблизить: до трёх самых резких мест, во времени ролика без баннера-паузы."""
+def song_of(settings: dict) -> dict | None:
+    id = (settings.get("music") or {}).get("id")
+    m = db.get("music", id) if id else None
+    return m if m and (config.MUSIC / m["file"]).exists() else None
+
+
+def cuts_of(id: str) -> list[float]:
+    p = src_dir(id) / "cuts.json"
+    return json.loads(p.read_text("utf-8")) if p.exists() else []
+
+
+def seen_through(id: str) -> bool:
+    return (src_dir(id) / "cuts.json").exists()
+
+
+def replay_of(id: str) -> list[dict]:
+    p = src_dir(id) / "replay.json"
+    return json.loads(p.read_text("utf-8")) if p.exists() else []
+
+
+def loud_peak(clip: dict) -> float:
+    """Самое громкое место ролика, секунды от его начала: сюда просится сильная доля музыки."""
+    x = loudness_of(clip["source_id"])[int(clip["start"] / media.HOP): int(clip["end"] / media.HOP)]
+    speed = render.clamp(clip["settings"].get("speed", 1), 0.5, 2)
+    return round(float(np.convolve(x, np.ones(5) / 5, "same").argmax()) * media.HOP / speed, 2) if len(x) > 10 else 0.0
+
+
+def punches(clip: dict, pause: tuple | None = None) -> list[float]:
+    """Где приблизить, во времени ролика без баннера-паузы: резкие места или доли музыки."""
+    st = render.merge(render.DEFAULTS, clip["settings"])
+    song = song_of(st)
+    if song and song.get("beats"):
+        base = render.out_duration(clip)
+        if st["music"]["beat"]:
+            at, d = pause or (1e9, 0)
+            got = music.pulses(song["beats"], st["music"]["start"], base + d)
+            return [round(t if t < at else t - d, 2) for t in got if not at <= t < at + d]
+        return [t for t in music.on_beat(_sharp(clip), song["beats"], st["music"]["start"]) if t < base - 1]
+    return _sharp(clip)
+
+
+def _sharp(clip: dict) -> list[float]:
+    """До трёх самых резких мест."""
     a, b = clip["start"], clip["end"]
     loud = loudness_of(clip["source_id"])[int(a / media.HOP): int(b / media.HOP)]
     if len(loud) < 40:
@@ -179,6 +220,11 @@ def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tup
     try:
         with yt_dlp.YoutubeDL(opts) as y:
             info = y.extract_info(url)
+        a, b = start or 0, end or 1e9
+        hot = [{"start_time": p["start_time"] - a, "end_time": p["end_time"] - a, "value": p["value"]} for p in info.get("heatmap") or []
+               if p["end_time"] > a and p["start_time"] < b]
+        if hot:  # что зрители пересматривают чаще всего
+            (folder / "replay.json").write_text(json.dumps(hot), "utf-8")
     except yt_dlp.utils.DownloadError as e:
         text = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).removeprefix("ERROR: ")
         if "not a bot" in text:
@@ -310,25 +356,54 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
             raise
         except Exception as e:  # noqa: BLE001 — без модели звуков моменты находятся по громкости
             jobs.log.warning("Смех и крики не проверены: %s", e)
+    if s.get("kind") == "film":
+        look_through(id, path, info["duration"], ctx, 0.85)
     if not db.update("sources", id, status="ready", duration=info["duration"], width=w, height=h, fps=info["fps"],
-                     has_audio=bool(info["acodec"]), preview=prev.name, moments=find(id, info["duration"])):
+                     has_audio=bool(info["acodec"]), preview=prev.name,
+                     moments=find(id, info["duration"], *((12, 25, 60) if s.get("kind") == "film" else ()))):
         shutil.rmtree(folder, ignore_errors=True)  # источник удалили, пока шёл разбор
         return
     if job["params"].get("transcribe") and info["acodec"]:
         jobs.add("transcribe", id, s["title"])
 
 
+def look_through(id: str, path: Path, duration: float, ctx: jobs.Ctx, base: float) -> None:
+    """Для фильма: монтажные склейки и чёрные полосы."""
+    ctx.progress(base, "Ищу склейки сцен")
+    cut = film.cuts(path, duration, lambda p: ctx.progress(base + p * (0.98 - base), "Ищу склейки сцен"), ctx.cancelled)
+    (src_dir(id) / "cuts.json").write_text(json.dumps(cut), "utf-8")
+    db.update("sources", id, inner=film.bars(path, duration))
+
+
+def _film_error(job, text, cancelled):
+    db.update("sources", job["ref"], status="ready", kind="stream")
+
+
+@jobs.handler("film", "cpu", _film_error)
+def film_job(job: dict, ctx: jobs.Ctx) -> None:
+    """Запись объявили фильмом уже после разбора."""
+    s = db.get("sources", job["ref"])
+    if s:
+        look_through(s["id"], src_file(s), s["duration"], ctx, 0.0)
+        db.update("sources", s["id"], status="ready", moments=find(s["id"], s["duration"], 12, 25, 60))
+
+
 def find(id: str, duration: float, count=10, min_len=20, max_len=45) -> list[dict]:
-    loud, msgs, who = loudness_of(id), chat_of(id), streamer_of(db.get("sources", id))
+    s = db.get("sources", id) or {}
+    loud, msgs, who = loudness_of(id), chat_of(id), streamer_of(s)
+    again = senses.replay_heat(replay_of(id), media.HOP, duration)
+    if s.get("kind") == "film":
+        return film.moments(duration, cuts_of(id), [w for w in words_of(id) if not w.get("x")], loud,
+                            again + 0.4 * sounds.heat(sounds_of(id), media.HOP, duration), count, min_len, max_len)
     talk = chat.heat(msgs, loud, media.HOP, duration, who.get("ignore_chat") or ())[0] if msgs else np.zeros(max(1, int(duration / media.HOP)))
     p = sounds_of(id)
     out = media.find_moments(loud, duration, [w for w in words_of(id) if not w.get("x")], who.get("per_stream") or count, min_len, max_len,
-                             talk + 0.5 * sounds.heat(p, media.HOP, duration))
+                             talk + 0.5 * sounds.heat(p, media.HOP, duration) + 0.8 * again)
     for m in out:
         a, b = int(m["start"] / media.HOP), int(m["end"] / media.HOP) + 1
         q = p[int(m["start"] / sounds.STEP): int(m["end"] / sounds.STEP) + 1]
         m["why"] = [w for w, on in (("чат", talk[a:b].max(initial=0) > 0.35), ("смех", len(q) and q[:, 0].max() > 0.4),
-                                    ("крик", len(q) and q[:, 1].max() > 0.4)) if on]
+                                    ("крик", len(q) and q[:, 1].max() > 0.4), ("пересматривают", again[a:b].max(initial=0) > 0.6)) if on]
     return out
 
 
@@ -351,7 +426,7 @@ def transcribe_job(job: dict, ctx: jobs.Ctx) -> None:
     if not db.get("sources", id):
         return
     (src_dir(id) / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
-    db.update("sources", id, transcript="ready", moments=find(id, s["duration"]))
+    db.update("sources", id, transcript="ready", moments=find(id, s["duration"], *((12, 25, 60) if s.get("kind") == "film" else ())))
 
 
 # ---------- рендер ----------
@@ -376,12 +451,16 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
     back = db.get("fons", st["fon"]["id"]) if st["layout"] == "fon" and st["fon"]["id"] else None
     if st["layout"] == "fon" and (not back or back["status"] != "ready"):
         raise media.MediaError("Фон под вебку не выбран или ещё не готов")
+    song = song_of(st)
+    if st["music"]["id"] and not song:
+        raise media.MediaError("Трек удалён из материалов. Выбери другой или убери музыку")
     db.update("clips", clip["id"], status="rendering", error=None)
     ctx.progress(0, "Собираю ролик")
     clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
                           clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
                           words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
-                          punches(clip) if st["punch"]["on"] else [], sfx_file(st["sfx"]["id"]))
+                          punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else [],
+                          sfx_file(st["sfx"]["id"]), config.MUSIC / song["file"] if song else None)
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
@@ -540,16 +619,52 @@ def _judge_error(job, text, cancelled):
     db.update("sources", job["ref"], judging=False, judge_error=None if cancelled else text)
 
 
+def sense(s: dict, moments: list[dict], ctx: jobs.Ctx | None = None) -> list[dict]:
+    """Глаза и уши: для каждого момента лист кадров, события звука, интонация, пересмотры."""
+    path, words, loud = src_file(s), [w for w in words_of(s["id"]) if not w.get("x")], loudness_of(s["id"])
+    again, eyes, ears = replay_of(s["id"]), db.setting("ai_eyes", True), db.setting("ai_ears", False)
+    face, normal = None, {}
+    if eyes and s.get("kind") != "film" and path.exists():
+        face = streamer_of(s).get("face") or faces.find(path, s["duration"])
+    if s.get("has_audio") and path.exists():
+        normal = senses.normal_voice(path, s["duration"], words, loud)
+    heat = senses.replay_heat(again, media.HOP, s["duration"]) if again else None
+    out = []
+    for i, m in enumerate(moments):
+        if ctx:
+            if ctx.cancelled():
+                raise media.Cancelled()
+            ctx.progress(0.01 + 0.28 * i / len(moments), "Смотрю и слушаю моменты")
+        d: dict = {}
+        if path.exists():
+            if eyes:
+                d["sheet"] = senses.frames(path, m, face, s["duration"])
+            if s.get("has_audio"):
+                x = senses.pcm(path, m["start"], m["end"])
+                try:
+                    d["sounds"] = senses.events(x, m["start"])
+                except Exception as e:  # noqa: BLE001 — нет модели звуков, обойдёмся интонацией
+                    jobs.log.warning("События звука: %s", e)
+                d["voice"] = senses.voice(m, words, loud, x, normal)
+                if ears:
+                    d["audio"] = senses.mp3(path, m["start"], m["end"])
+        if heat is not None:
+            d["replayed"] = bool(heat[int(m["start"] / media.HOP): int(m["end"] / media.HOP) + 1].max(initial=0) > 0.6)
+        out.append({k: v for k, v in d.items() if v is not None})
+    return out
+
+
 @jobs.handler("judge", "net", _judge_error)
 def judge_job(job: dict, ctx: jobs.Ctx) -> None:
     s = db.get("sources", job["ref"])
     if not s:
         return
-    ctx.progress(0.01, "Claude читает моменты")
+    feel = sense(s, s["moments"], ctx)
+    ctx.progress(0.3, "Нейросети оценивают моменты")
     who = streamer_of(s)
     rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
     out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
-                      lambda p: ctx.progress(p, "Claude читает моменты"))
+                      lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream")
     db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
 
 

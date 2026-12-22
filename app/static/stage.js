@@ -11,11 +11,12 @@ Object.assign(FONTS.rubik, { k: 0.6527, a: 0.6958 });
 Object.assign(FONTS.unbounded, { k: 0.646, a: 0.8152 });
 export const fontsReady = Promise.all(Object.values(FONTS).map(f => document.fonts.load(f.css.replace('{}', 40), 'Аa')));
 
+const s2 = st => st.s.music.beat && st.song ? st.beatCfg : st.punchCfg;
 const mask = w => w.replace(/^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su, (_, a, c, b) => a + ((c = [...c]).length > 2 ? c[0] + '*'.repeat(c.length - 2) + c.at(-1) : '**') + b);
 
 export class Stage {
   constructor(canvas, video, { onChange, onTime, safe, styles, key }) {
-    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], punchCfg: null,
+    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], punchCfg: null, beatCfg: null, song: null, audio: null,
       banner: null, fon: null, drag: null, playing: false, now: 0 });
     this.ctx = canvas.getContext('2d');
     canvas.width = 540; canvas.height = 960;
@@ -38,7 +39,7 @@ export class Stage {
     this.raf = requestAnimationFrame(loop);
   }
 
-  destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); }
+  destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); this.audio?.pause(); }
 
   setClip(clip) { this.clip = clip; this.s = clip.settings; this.stop(); this.seek(0); }
 
@@ -58,6 +59,12 @@ export class Stage {
     this.fon = f; this.fonVideo = null;
     if (!f) return;
     this.fonVideo = Object.assign(document.createElement('video'), { muted: true, loop: true, playsInline: true, preload: 'auto', src: `/media/fon/${f.id}` });
+  }
+
+  setSong(m) {
+    if (this.song?.id === m?.id) return;
+    this.audio?.pause();
+    this.song = m; this.audio = m ? Object.assign(new Audio(`/media/music/${m.id}`), { preload: 'auto' }) : null;
   }
 
   // ---------- время ролика: из-за баннера-паузы оно не совпадает со временем видео ----------
@@ -115,7 +122,12 @@ export class Stage {
     const t = this.now, held = this.held;
     const win = this.banner ? this.windows.find(([a, b]) => t >= a && t < b) : null;
     this.sync(t, win);
-    video.volume = Math.min(1, s.volume) * (win && this.banner.has_audio && s.banner.sound && s.banner.duck ? 0.2 : 1);
+    const m = s.music, loudBan = win && this.banner.has_audio && s.banner.sound;
+    if (this.audio && this.audio.duration) {
+      this.audio.volume = Math.min(1, m.volume) * (loudBan ? 0.15 : 1) * Math.min(1, Math.max(0, this.length - t) / 1.2);
+      this.follow(this.audio, (m.start + t) % this.audio.duration, this.playing);
+    }
+    video.volume = this.audio && m.only ? 0 : Math.min(1, s.volume) * (win && this.banner.has_audio && s.banner.sound && s.banner.duck ? 0.2 : 1);
 
     ctx.setTransform(this.canvas.width / W, 0, 0, this.canvas.height / H, 0, 0);
     ctx.fillStyle = '#0b0b10'; ctx.fillRect(0, 0, W, H);
@@ -161,7 +173,7 @@ export class Stage {
 
   zoom() { // приближение на сильной фразе: та же кривая, что в render.punch
     if (!this.s.punch.on || !this.punchCfg) return 1;
-    const { zoom, up, hold, down } = this.punchCfg, b = this.toBase(this.now), c = x => Math.min(1, Math.max(0, x));
+    const { zoom, up, hold, down } = s2(this), b = this.toBase(this.now), c = x => Math.min(1, Math.max(0, x));
     return this.punches.reduce((z, t) => z + zoom * c((b - t) / up) * (1 - c((b - t - up - hold) / down)), 1);
   }
 
@@ -182,7 +194,15 @@ export class Stage {
       const k = Math.max(dw / sw, dh / sh), cw = dw / k, ch = dh / k;
       ctx.drawImage(v, sx + (sw - cw) * cx, sy + (sh - ch) / 2, cw, ch, dx, dy, dw, dh);
     };
-    if (s.layout === 'crop') return cover(0, 0, vw, vh, 0, 0, W, H, s.crop_x);
+    if (s.layout === 'crop') {
+      const k = Math.max(W / vw, H / vh) * s.zoom, w = vw * k, h = vh * k;
+      let x = (w - W) * s.crop_x;
+      if (s.follow.length) { // кадр держит героя: свой центр у каждого плана
+        const now = this.clip.start + this.toBase(this.now) * this.speed, p = s.follow.findLast(f => f.t <= now + 0.02) || s.follow[0];
+        x = Math.min(w - W, Math.max(0, w * p.x - W / 2));
+      }
+      return ctx.drawImage(v, -x, (H - h) / 2, w, h);
+    }
     const [x, y, w, h] = s.split.face, face = (dy, dh) => cover(x * vw, y * vh, w * vw, h * vh, 0, dy, W, dh, 0.5);
     if (s.layout === 'cam') return face(0, H);
     if (s.layout === 'split' || s.layout === 'fon') {

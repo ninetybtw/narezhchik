@@ -12,6 +12,9 @@ export const LOOKS = [
   { name: 'Игра крупно', hint: 'Игра занимает 70% кадра: подходит заказчикам с требованием от 60%', set: {
     layout: 'split', punch: { on: true }, split: { ratio: 0.3, pos: 'top' }, hook: { ...text(0.355, 90), dur: 3 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 108, color: '#ffffff', accent: GOLD, upper: true, y: 0.72 } } },
+  { name: 'Кино', hint: 'Фильмы и сериалы: на весь экран, субтитры внизу, без подсветки', set: {
+    layout: 'crop', punch: { on: false }, hook: { ...text(0.15, 88), dur: 3 },
+    captions: { on: true, style: 'bold', font: 'rubik', size: 92, color: '#ffffff', accent: GOLD, upper: false, y: 0.74 } } },
   { name: 'Размытый фон', hint: 'Подходит любому видео: кадр целиком, по краям размытие', set: {
     layout: 'blur', zoom: 1.25, hook: { style: 'box', font: 'rubik', size: 84, color: '#111111', box_color: '#ffffff', accent: '#e0312d', y: 0.14, dur: 0 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 112, color: '#ffffff', accent: '#ffe14d', upper: true, y: 0.72 } } },

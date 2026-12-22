@@ -40,10 +40,10 @@ export async function streamersPage(root, meta, jobs) {
     const words = (k, ph) => h('input', { value: v[k].join(', '), placeholder: ph, oninput: e => { v[k] = e.target.value.split(','); } }), num = (k, ph) => h('input', { type: 'number', min: 1, max: 100, value: v[k] ?? '', placeholder: ph, oninput: e => { v[k] = e.target.value || null; } });
     fill(right, h('h1', {}, d.id ? `Изменить: ${d.name}` : 'Новый стример'),
       h('div', { class: 'two' }, f('Имя, как в надписях', text('name', false, 'Строго')), f('Ссылка на канал', text('url', false, 'https://www.twitch.tv/strogo'), 'Twitch, YouTube, Kick'),
-        f('Начало описания поста', text('description', true, 'twitch.tv/strogo #строго')), f('Что не брать', text('ne_brat', true, 'Разговоры о семье'), 'Читает Claude, когда оценивает моменты'),
+        f('Начало описания поста', text('description', true, 'twitch.tv/strogo #строго')), f('Что не брать', text('ne_brat', true, 'Разговоры о семье'), 'Читают нейросети, когда оценивают моменты'),
         f('Имена и сленг', words('words', 'Строго, дроп, апгрейд'), 'Подсказка для распознавания речи'), f('Кого не считать в чате', words('ignore_chat', 'ники ботов и модераторов')),
         f('Шаблон оформления', h('select', { onchange: e => { v.template = e.target.value || null; } }, h('option', { value: '' }, 'Без шаблона'), templates.map(t => h('option', { value: t.id, selected: t.id === v.template }, t.name)))),
-        f('Моментов с одного эфира', num('per_stream', 'сколько найдётся')), f('Минимальный балл Claude', num('min_score', `как в настройках, ${meta.threshold}`))),
+        f('Моментов с одного эфира', num('per_stream', 'сколько найдётся')), f('Минимальный балл', num('min_score', `как в настройках, ${meta.threshold}`))),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.no_banner, onchange: e => { v.no_banner = e.target.checked; } }), 'Его программа не принимает чужие баннеры'),
       h('div', { class: 'row' }, h('button', { class: 'main', onclick: act(async () => { const { id, created, face, ads, watch, hold, ...body } = v; const r = id ? await api('PATCH', `/api/streamers/${id}`, body) : await api('POST', '/api/streamers', body); await reload(r.id); toast('Карточка сохранена'); }) }, 'Сохранить'),
         h('button', { class: 'quiet', onclick: () => { draft = null; draw(); } }, 'Отмена')));

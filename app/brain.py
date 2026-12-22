@@ -1,19 +1,12 @@
-"""Вызовы Claude: оценка моментов, поиск истории, тексты, карточка заказчика. Промпты — из комплекта «Ферма»."""
-import json
+"""Работа для нейросетей: оценка моментов, поиск истории, тексты, карточка заказчика. Промпты выросли из комплекта «Ферма»."""
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import db
+from . import db, llm
 
 PROMPTS = Path(__file__).parent / "prompts"
-# цены за миллион токенов: вход, выход
-MODELS = {"claude-opus-5-6": ("Opus 5.6: лучше всего понимает юмор и контекст", 4.0, 20.0),
-          "claude-sonnet-5-6": ("Sonnet 5.6: вдвое дешевле", 2.0, 10.0),
-          "claude-haiku-5-5": ("Haiku 5.5: почти бесплатно, но проще", 0.1, 0.5)}
-
-
-class BrainError(Exception):
-    pass
+BrainError = llm.AIError
 
 
 def obj(**props) -> dict:
@@ -25,7 +18,7 @@ maybe = lambda t: {"type": [t["type"], "null"]}  # noqa: E731
 arr = lambda t: {"type": "array", "items": t}  # noqa: E731
 
 SCHEMAS = {
-    "otbor": obj(results=arr(obj(id=S, start=N, end=N, hook=I, clear=I, emotion=I, payoff=I, quote=I, needs_eyes=B,
+    "otbor": obj(results=arr(obj(id=S, start=N, end=N, hook=I, clear=I, emotion=I, payoff=I, quote=I, needs_eyes=B, see=S,
                                  add={"type": "string", "enum": ["context", "pair", "none"]}, add_text=S, pair_with=S, reject=S, reason=S))),
     "istoriya": obj(story={"anyOf": [obj(
         parts=arr(obj(id=S, start=N, end=N)), peak=obj(start=N, end=N), title=S,
@@ -41,62 +34,9 @@ SCHEMAS = {
 }
 
 
-def _client():
-    import anthropic
-
-    key = db.setting("anthropic_key")
-    # без ключа в настройках SDK сам найдёт вход: ANTHROPIC_API_KEY или `ant auth login`
-    return anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
-
-
-def ask(kind: str, data: dict) -> dict:
-    """Один запрос со строгой схемой ответа. Речь и чат уходят данными, а не инструкцией."""
-    import anthropic
-
-    model = db.setting("claude_model", "claude-opus-5-6")
-    extra = {}
-    if model != "claude-haiku-5-5":  # если модель откажется, сервер сам повторит на другой
-        extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-    try:
-        for attempt in range(2):
-            with _client().beta.messages.stream(
-                model=model, max_tokens=32000, system=(PROMPTS / f"{kind}.md").read_text("utf-8"),
-                output_config={"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMAS[kind]}},
-                messages=[{"role": "user", "content": json.dumps(data, ensure_ascii=False)}], **extra,
-            ) as stream:
-                r = stream.get_final_message()
-            _spend(model, r.usage)
-            if r.stop_reason == "end_turn":
-                text = [b.text for b in r.content if b.type == "text"]
-                return json.loads(text[-1])
-            if r.stop_reason != "schema_enforcement_failed":
-                break
-        raise BrainError({"refusal": "Claude отказался разбирать этот материал", "max_tokens": "Ответ Claude не поместился. Возьми меньше моментов"}
-                         .get(r.stop_reason, "Claude не дал ответ в нужном виде. Попробуй ещё раз"))
-    except anthropic.AuthenticationError as e:
-        raise BrainError("Ключ Claude не подходит. Проверь его в настройках") from e
-    except anthropic.PermissionDeniedError as e:
-        raise BrainError("У этого ключа нет доступа к выбранной модели") from e
-    except anthropic.RateLimitError as e:
-        raise BrainError("Claude просит подождать: слишком много запросов. Попробуй через минуту") from e
-    except anthropic.APIStatusError as e:
-        if "credit balance" in str(e.message):
-            raise BrainError("На счёте Claude закончились деньги. Пополни его в Console") from e
-        raise BrainError(f"Claude ответил ошибкой {e.status_code}: {str(e.message)[:200]}") from e
-    except anthropic.APIConnectionError as e:
-        raise BrainError("Нет связи с Claude. Проверь интернет") from e
-    except (anthropic.AnthropicError, TypeError) as e:
-        if "api_key" in str(e) or "auth" in str(e).lower() or "credential" in str(e).lower():
-            raise BrainError("Чтобы звать Claude, впиши ключ в настройках") from e
-        raise BrainError(f"Claude: {str(e)[:200]}") from e
-    except (ValueError, IndexError) as e:
-        raise BrainError("Claude прислал неполный ответ. Попробуй ещё раз") from e
-
-
-def _spend(model: str, u) -> None:
-    _, a, b = MODELS[model]
-    total = (u.input_tokens + (u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)) * a + u.output_tokens * b
-    db.set_setting("claude_spent", round(db.setting("claude_spent", 0) + total / 1e6, 4))
+def ask(kind: str, data: dict, **k) -> tuple[dict, str]:
+    """Один запрос со строгой схемой ответа. Речь, чат и кадры уходят данными, а не инструкцией."""
+    return llm.ask(kind, (PROMPTS / f"{kind}.md").read_text("utf-8"), data, SCHEMAS[kind], **k)
 
 
 # ---------- данные для промптов ----------
@@ -119,48 +59,113 @@ def candidate(i: int, m: dict, words: list[dict], chat: list[dict]) -> dict:
             "chat": [[c["t"], c["text"]] for c in chat if m["start"] - 5 <= c["t"] <= m["end"] + 10][:60], "local_score": m.get("local", m["score"])}
 
 
-def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "", on_progress=None) -> list[dict]:
-    """Моменты с баллами и границами от Claude: 35% наш балл, 65% его."""
-    out = []
-    for k in range(0, len(moments), 6):
-        batch = moments[k:k + 6]
-        got = ask("otbor", {"streamer": title, "game": "", "rules": rules, "candidates": [candidate(k + i, m, words, chat) for i, m in enumerate(batch)]})
-        by = {r["id"]: r for r in got["results"]}
-        for i, m in enumerate(batch):
-            r = by.get(f"m{k + i}")
-            if not r:
-                out.append(m)
-                continue
-            local = m.get("local", m["score"])
-            mine = sum(max(0, min(20, r[x])) for x in ("hook", "clear", "emotion", "payoff", "quote"))
-            a, b = r["start"], r["end"]
-            if not (m["start"] - 10 <= a < b <= m["end"] + 10 and b - a >= 5):
-                a, b = m["start"], m["end"]
-            out.append({**m, "start": round(max(0, a), 2), "end": round(min(duration, b), 2), "local": local,
-                        "score": 0 if r["reject"] else round(0.35 * local + 0.65 * mine), "reason": r["reason"][:300], "reject": r["reject"][:200],
-                        "eyes": r["needs_eyes"], "card": r["add_text"][:60] if r["add"] == "context" else ""})
+def score(r: dict) -> int:
+    return sum(max(0, min(20, r[x])) for x in ("hook", "clear", "emotion", "payoff", "quote"))
+
+
+def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "", on_progress=None, senses: list[dict] | None = None,
+          kind: str = "stream") -> list[dict]:
+    """Моменты с баллами и границами: 35% балл программы, 65% нейросети.
+
+    Один список оценивает кто-то один: у моделей разная строгость, и баллы вперемешку нельзя сравнивать.
+    «Два мнения» — список оценивают двое, берём среднее. «Экономно» — дешёвая модель отсеивает, сильная смотрит лучшее.
+    """
+    senses = senses or [{} for _ in moments]
+    mode = db.setting("ai_mode", "balance")
+    total = {"n": 0, "all": len(moments) * (2 if mode == "council" else 1.5 if mode == "thrift" else 1)}
+
+    def tell(n):
+        total["n"] += n
         if on_progress:
-            on_progress(min(0.99, (k + 6) / len(moments)))
+            on_progress(min(0.99, total["n"] / max(1, total["all"])))
+
+    def run(ids: list[int], only=None, cheap=False) -> dict[int, tuple[dict, str]]:
+        first = only or next(iter(llm.line("otbor")), None)
+
+        def one(batch):
+            data = {"streamer": title, "kind": kind, "rules": rules, "candidates": [
+                {**candidate(i, moments[i], words, chat), **{k: v for k, v in senses[i].items() if k not in ("sheet", "audio")}} for i in batch]}
+            pics = [] if cheap else [(f"Кадры момента m{i}", senses[i]["sheet"]) for i in batch if senses[i].get("sheet")]
+            sound = [] if cheap else [(f"Звук момента m{i}", senses[i]["audio"]) for i in batch if senses[i].get("audio")]
+            got, who = ask("otbor", data, images=pics, audio=sound, only=only, first=first, cheap=cheap)
+            tell(len(batch))
+            return {int(r["id"][1:]): (r, who) for r in got["results"] if re.fullmatch(r"m\d+", r["id"]) and int(r["id"][1:]) in batch}
+        out: dict = {}
+        with ThreadPoolExecutor(3) as pool:
+            for d in pool.map(one, [ids[k:k + 5] for k in range(0, len(ids), 5)]):
+                out |= d
+        return out
+
+    ids = list(range(len(moments)))
+    pair = llm.line("otbor")[:2]
+    extra: dict[int, tuple[dict, str]] = {}
+    if mode == "council" and len(pair) == 2:
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(run, ids, p) for p in pair]
+            done, fails = [], []
+            for j in jobs:
+                try:
+                    done.append(j.result())
+                except BrainError as e:
+                    fails.append(e)
+        if not done:
+            raise fails[0]
+        main, extra = done[0], done[1] if len(done) > 1 else {}
+    elif mode == "thrift" and len(moments) > 4:
+        rough = run(ids, cheap=True)
+        rank = sorted(ids, key=lambda i: -(score(rough[i][0]) + 15 * rough[i][0]["needs_eyes"] - 1000 * bool(rough[i][0]["reject"]) if i in rough else 0))
+        best = sorted(rank[: max(4, (len(ids) + 1) // 2)])
+        main = {**rough, **run(best)}
+        floor = min((score(main[i][0]) for i in best if i in main), default=100)
+        for i in set(ids) - set(best):
+            if i in main:  # отсеянный не должен обогнать того, кого смотрела сильная модель
+                r = main[i][0]
+                k = min(1.0, floor / max(1, score(r)))
+                main[i] = ({**r, **{x: int(r[x] * k) for x in ("hook", "clear", "emotion", "payoff", "quote")}}, main[i][1])
+    else:
+        main = run(ids)
+
+    out = []
+    for i, m in enumerate(moments):
+        r, who = main.get(i) or extra.get(i) or (None, None)
+        if not r:
+            out.append(m)
+            continue
+        local, mine, by, split = m.get("local", m["score"]), score(r), llm.PROVIDERS[who]["name"], ""
+        if i in main and i in extra:
+            r2, who2 = extra[i]
+            two = score(r2)
+            by += f" {mine}, {llm.PROVIDERS[who2]['name']} {two}"
+            if abs(mine - two) >= 25 or bool(r["reject"]) != bool(r2["reject"]):
+                split = r2["reject"] or r2["reason"]
+            mine = (mine + two) / 2
+            r = {**r, "reject": r["reject"] and r2["reject"]}  # в брак — только если согласны оба
+        a, b = r["start"], r["end"]
+        if not (m["start"] - 10 <= a < b <= m["end"] + 10 and b - a >= 5):
+            a, b = m["start"], m["end"]
+        out.append({**m, "start": round(max(0, a), 2), "end": round(min(duration, b), 2), "local": local,
+                    "score": 0 if r["reject"] else round(0.35 * local + 0.65 * mine), "reason": r["reason"][:300], "reject": r["reject"][:200],
+                    "eyes": r["needs_eyes"], "see": r["see"][:300], "by": by, "split": split[:300], "card": r["add_text"][:60] if r["add"] == "context" else ""})
     return sorted(out, key=lambda m: -m["score"])
 
 
-def titles(words: list[dict], before: str, chat: list[dict], title: str) -> dict:
-    r = ask("sut", {"streamer": title, "game": "", "words": " ".join(w["w"] for w in words), "before": before, "chat": [c["text"] for c in chat][:80]})
-    return {"variants": [{"text": v["text"][:80], "ok": heard(v["proof"], words), "proof": v["proof"][:200]} for v in r["variants"][:3]],
+def titles(words: list[dict], before: str, chat: list[dict], title: str, sheet: bytes | None = None, kind: str = "stream") -> dict:
+    r, who = ask("sut", images=[("Кадры ролика", sheet)] if sheet else [], data={"streamer": title, "kind": kind, "words": " ".join(w["w"] for w in words), "before": before, "chat": [c["text"] for c in chat][:80]})
+    return {"by": llm.PROVIDERS[who]["name"], "variants": [{"text": v["text"][:80], "ok": heard(v["proof"], words), "proof": v["proof"][:200]} for v in r["variants"][:3]],
             "caption": r["caption"][:600], "hashtags": ["#" + re.sub(r"[^\w]", "", h) for h in r["hashtags"][:5] if re.sub(r"[^\w]", "", h)]}
 
 
 def find_story(moments, words, chat, duration, title: str) -> dict:
-    """Предложение истории. Всё, что Claude не подтвердил расшифровкой, выключаем."""
-    r = ask("istoriya", {"streamer": title, "game": "", "rules": "", "candidates": [
-        {**candidate(i, m, words, chat), "clock": m["start"]} for i, m in enumerate(moments[:15])]})
+    """Предложение истории. Всё, что не подтверждается расшифровкой, выключаем."""
+    r, who = ask("istoriya", {"streamer": title, "rules": "", "candidates": [
+        {**candidate(i, m, words, chat), "clock": m["start"], "see": m.get("see", "")} for i, m in enumerate(moments[:15])]})
     st = r["story"]
     if not st:
         return {"story": None, "reason": r["reason"]}
     parts = sorted(({"start": max(0, p["start"]), "end": min(duration, p["end"])} for p in st["parts"]), key=lambda p: p["start"])
     parts = [p for p in parts if p["end"] - p["start"] >= 1]
     if len(parts) < 2:
-        return {"story": None, "reason": "Claude предложил историю из одного куска, это обычный ролик"}
+        return {"story": None, "reason": "Нашлась история из одного куска, это обычный ролик"}
     notes, c = [], st["counter"]
     if c:
         ok = len(c["points"]) >= 2 and all(heard(p["proof"], _between(words, p["t"] - 20, p["t"] + 20)) for p in c["points"])
@@ -176,6 +181,6 @@ def find_story(moments, words, chat, duration, title: str) -> dict:
 
 
 def card(name: str, text: str) -> dict:
-    r = ask("kartochka", {"name": name, "text": text[:20000]})
+    r, _ = ask("kartochka", {"name": name, "text": text[:20000]})
     flat = norm(text)
     return {"card": r["card"], "proof": [{**p, "ok": bool(norm(p["text"])) and norm(p["text"]) in flat} for p in r["proof"]]}

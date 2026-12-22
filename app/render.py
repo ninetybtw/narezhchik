@@ -17,6 +17,7 @@ DEFAULTS = {
     "speed": 1.0, "volume": 1.0, "fps": 30, "loud": True,
     "mat": {"mask": True, "clean": "youtube"},
     "punch": {"on": False}, "bar": {"on": False, "color": "#ffd700"}, "sfx": {"id": None, "volume": 0.5},
+    "music": {"id": None, "start": 0.0, "volume": 0.35, "duck": True, "only": False, "beat": False}, "follow": [],
     "banner": {"id": None, "mode": "full", "at": 3, "dur": 0, "x": 0.05, "y": 0.62, "w": 0.9, "opacity": 1.0,
                "fade": True, "chroma": False, "chroma_color": "#00ff00", "sound": True, "volume": 1.0, "duck": True,
                "auto": True, "where": "middle", "stop": "blur", "repeat": False},
@@ -91,11 +92,22 @@ def beeps(clip: dict, words: list[dict], pause=None, extra=()) -> list[tuple[flo
 
 
 PUNCH = {"zoom": 0.12, "up": 0.2, "hold": 1.5, "down": 0.3}  # приближение на сильной фразе
+BEAT = {"zoom": 0.07, "up": 0.06, "hold": 0.02, "down": 0.35}  # толчок в такт музыке
 
 
-def punch(label: str, times: list[float], w: int, h: int, tag: str) -> str:
+def look_at(track: list[dict], start: float, speed: float) -> str:
+    """Выражение ffmpeg: середина кадра (доля ширины) для каждого плана."""
+    out, was = f"{track[0]['x']:.3f}", track[0]["x"]
+    for p in track[1:80]:
+        t = (p["t"] - start) / speed
+        out += f"+({p['x'] - was:.3f})*gte(t,{t:.3f})"
+        was = p["x"]
+    return out
+
+
+def punch(label: str, times: list[float], w: int, h: int, tag: str, k: dict = PUNCH) -> str:
     """Плавно увеличивает середину кадра в указанные секунды. Размер кадра не меняется."""
-    z = "1+" + "+".join(f"{PUNCH['zoom']}*clip((t-{t:.3f})/{PUNCH['up']},0,1)*(1-clip((t-{t + PUNCH['up'] + PUNCH['hold']:.3f})/{PUNCH['down']},0,1))"
+    z = "1+" + "+".join(f"{k['zoom']}*clip((t-{t:.3f})/{k['up']},0,1)*(1-clip((t-{t + k['up'] + k['hold']:.3f})/{k['down']},0,1))"
                         for t in times)
     return (f"[{label}]split[pa{tag}][pb{tag}];[pb{tag}]scale=w='2*trunc({w}*({z})/2)':h='2*trunc({h}*({z})/2)':eval=frame[pc{tag}];"
             f"[pa{tag}][pc{tag}]overlay=x='(W-w)/2':y='(H-h)/2':eval=frame[{label}z]")
@@ -111,7 +123,7 @@ STOP = {"blur": f"gblur=sigma=18:enable='{{on}}',{shade(0.8)}:enable='{{on}}'", 
 
 
 def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_path: Path | None, ass_path: Path,
-          chunks: list[dict], words: list[dict] = (), fon_path: Path | None = None, extra=(), fon_square: bool = False, punches=(), sfx: Path | None = None) -> tuple[list[str], str]:
+          chunks: list[dict], words: list[dict] = (), fon_path: Path | None = None, extra=(), fon_square: bool = False, punches=(), sfx: Path | None = None, song: Path | None = None) -> tuple[list[str], str]:
     """Возвращает аргументы ffmpeg и текст ASS-файла (его надо записать до запуска)."""
     s = merge(DEFAULTS, clip["settings"])
     speed = clamp(s["speed"], 0.5, 2)
@@ -138,8 +150,11 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
     cam = "facez" if zoom else "face"
     if layout == "fon" and not fon_path:
         raise media.MediaError("Выбери фон под вебку")
+    swing = BEAT if s["music"]["beat"] and song else PUNCH
     if layout == "crop":
-        f.append(f"[src]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}:(iw-{W})*{cx}:(ih-{H})/2[v0]")
+        z = clamp(s["zoom"], 1, 4)
+        x0 = f"'clip(iw*({look_at(s['follow'], clip['start'], speed)})-{W / 2:.0f},0,iw-{W})'" if s["follow"] else f"(iw-{W})*{cx}"
+        f.append(f"[src]scale={even(W * z)}:{even(H * z)}:force_original_aspect_ratio=increase,crop={W}:{H}:{x0}:(ih-{H})/2[v0]")
     elif layout == "cam":
         f.append(f"[src]{face},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]")
     elif layout in ("split", "fon"):
@@ -157,7 +172,7 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
             f.append("[src]split[a][b]")
         f += [f"[a]{face},scale={W}:{top}:force_original_aspect_ratio=increase,crop={W}:{top}[face]",
               f"[b]scale={W}:{H - top}:force_original_aspect_ratio=increase,crop={W}:{H - top}:(iw-{W})*{cx}:(ih-{H - top})/2[game]",
-              *([punch("face", punches, W, top, "f")] if zoom else []),
+              *([punch("face", punches, W, top, "f", swing)] if zoom else []),
               (f"[game][{cam}]" if s["split"]["pos"] == "bottom" else f"[{cam}][game]") + "vstack[v0]"]
     else:
         ar = source["width"] / source["height"]
@@ -171,7 +186,7 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
               "[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]"]
     last = "v0"
     if zoom and layout not in ("split", "fon"):
-        f.append(punch("v0", punches, W, H, "v"))
+        f.append(punch("v0", punches, W, H, "v", swing))
         last = "v0z"
     if pause:  # замираем: повторяем один кадр нужное число раз
         on = f"between(t,{pause[0]:.4f},{pause[0] + pause[1] - 0.5 / fps:.4f})"
@@ -254,6 +269,22 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
                      f"adelay={int(at * 1000)}:all=1[x{k}]")
             tracks.append(f"[x{k}]")
             n += 1
+    m = s["music"]
+    if song:
+        inputs += ["-stream_loop", "-1", "-ss", f"{max(0, float(m['start'])):.3f}", "-t", f"{total:.3f}", "-i", str(song)]
+        low = [f"between(t,{t0:.3f},{t0 + d:.3f})" for _, t0, d in sounds]  # под звук баннера музыка отходит
+        f.append(f"[{n}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,volume={clamp(m['volume'], 0, 2)}"
+                 + (f",volume=0.15:enable='{'+'.join(low)}'" if low else "") + f",afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2,apad[mu]")
+        n += 1
+        if m["only"]:
+            f.append(f"[{main}]volume=0[ms]")
+            tracks.append("[mu]")
+        elif m["duck"]:  # музыка сама приседает, когда говорят
+            f.append(f"[{main}]asplit[ms][mk];[mu][mk]sidechaincompress=threshold=0.02:ratio=8:attack=30:release=600[md]")
+            tracks.append("[md]")
+        else:
+            tracks.append("[mu]")
+        main = main if not (m["only"] or m["duck"]) else "ms"
     mix = "".join(tracks)
     level = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000" if s["loud"] else "alimiter=limit=0.95"
     f.append(f"[{main}]{mix}amix=inputs={len(tracks) + 1}:duration=first:normalize=0,{level}[a]")
@@ -268,10 +299,10 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
 
 
 def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_progress=None, cancelled=None,
-           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None) -> bool:
+           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None, song=None) -> bool:
     """Собирает ролик. Возвращает True, если рядом сделана версия с запикиванием (*.clean.mp4)."""
     ass_path, part, clean = out.with_suffix(".ass"), out.with_suffix(".part.mp4"), out.with_suffix(".clean.mp4")
-    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx)
+    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx, song)
     ass_path.write_text(text, encoding="utf-8")
     total, pause = timeline(clip, banner, words, source)
     how = merge(DEFAULTS, clip["settings"])["mat"]["clean"]

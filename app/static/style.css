@@ -158,3 +158,7 @@ details>summary{margin-bottom:8px}
 .net>button{justify-self:start}
 @media(max-width:1180px){.top{gap:14px}nav a{padding:0 9px}}
 @media(max-width:860px){.src-head{flex-wrap:wrap}.who{margin-left:0}}
+
+.net.ai{grid-column:1/-1}.ais{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:24px}.aibox{display:grid;gap:10px;align-content:start}.aibox h3 small{font-weight:400;margin-top:2px}
+.net .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px 18px;align-items:end}
+.src-head .who+.who{margin-left:0}

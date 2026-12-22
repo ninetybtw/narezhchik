@@ -6,7 +6,7 @@ import anthropic
 import numpy as np
 import pytest
 
-from app import banners, brain, db, render, rules, tasks
+from app import banners, brain, db, llm, render, rules, tasks
 from app.cards import DEFAULT
 from tests.test_api import api, ok  # noqa: F401
 from tests.test_logic import IMG, VID, st
@@ -101,7 +101,9 @@ def claude(monkeypatch):
         if isinstance(box.answer, Exception):
             raise box.answer
         return Stream()
-    monkeypatch.setattr(brain, "_client", lambda: types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(stream=stream))))
+    llm._rest.clear()
+    db.set_setting("anthropic_key", "k")
+    monkeypatch.setattr(llm, "claude_client", lambda: types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(stream=stream))))
     return box
 
 
@@ -109,7 +111,7 @@ W = [{"s": i, "e": i + .8, "w": w} for i, w in enumerate("ну всё я сли�
 
 
 def test_judge_mixes_scores_and_ignores_wild_borders(claude):
-    base = {"hook": 20, "clear": 20, "emotion": 20, "payoff": 20, "quote": 20, "needs_eyes": False, "add": "context", "add_text": "спор на лям",
+    base = {"hook": 20, "clear": 20, "emotion": 20, "payoff": 20, "quote": 20, "needs_eyes": False, "see": "орёт", "add": "context", "add_text": "спор на лям",
             "pair_with": "", "reject": "", "reason": "сильно"}
     claude.answer = {"results": [{**base, "id": "m0", "start": 9, "end": 31}, {**base, "id": "m1", "start": 0, "end": 900, "reject": "адрес"}]}
     out = brain.judge([{"start": 10, "end": 30, "score": 40}, {"start": 50, "end": 80, "score": 90}], W, [], 100, "С")
@@ -117,9 +119,9 @@ def test_judge_mixes_scores_and_ignores_wild_borders(claude):
     assert out[1]["score"] == 0 and out[1]["start"] == 50 and out[1]["reject"]
     again = brain.judge(out, W, [], 100, "С")
     assert again[0]["score"] == 79  # повторная оценка не накручивает балл
-    assert db.setting("claude_spent") == .012
+    assert llm.spent("claude") == {"usd": .012, "calls": 2}
     k = claude.calls[0]
-    assert k["model"] == "claude-opus-5-6" and k["fallbacks"] == "default" and "min" not in json.dumps(k["output_config"]["format"]["schema"]["properties"]["results"])
+    assert k["model"] == "claude-opus-5-6" and k["fallbacks"] == "default" and out[0]["see"] == "орёт" and out[0]["by"] == "Claude" and "min" not in json.dumps(k["output_config"]["format"]["schema"]["properties"]["results"])
 
 
 def test_titles_flag_unproven(claude):

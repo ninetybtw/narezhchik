@@ -34,6 +34,7 @@ async function videosPage(root) {
   const url = h('input', { type: 'url', placeholder: 'Ссылка на YouTube, Twitch, Kick, VK Видео', 'aria-label': 'Ссылка на видео' });
   const people = await api('GET', '/api/streamers'), who = h('select', { 'aria-label': 'Стример' }, h('option', { value: '' }, 'Не указан'), people.map(p => h('option', { value: p.id, selected: p.id === localStorage.who }, p.name)));
   who.onchange = () => { localStorage.who = who.value; };
+  const kind = h('select', { 'aria-label': 'Что за видео' }, h('option', { value: 'stream' }, 'Стрим, ролик, подкаст'), h('option', { value: 'film' }, 'Фильм или сериал'));
   const from = h('input', { class: 'tc', placeholder: '0:00', 'aria-label': 'Скачать с' }), to = h('input', { class: 'tc', placeholder: 'конец', 'aria-label': 'Скачать до' });
   const ch = h('input', { type: 'checkbox', checked: localStorage.ch === '1', onchange: () => { localStorage.ch = ch.checked ? '1' : '0'; } });
   const prog = h('div', { class: 'up' });
@@ -41,7 +42,7 @@ async function videosPage(root) {
     for (const f of files) {
       const line = h('p', {}, f.name, h('progress', { max: 1, value: 0 }));
       prog.append(line);
-      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}&streamer=${who.value}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
+      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}&streamer=${who.value}&kind=${kind.value}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
       line.remove(); jobsNow(); await draw();
     }
   };
@@ -51,12 +52,13 @@ async function videosPage(root) {
   root.append(h('section', { class: 'intake' }, drop,
     h('form', { class: 'link', onsubmit: e => { e.preventDefault(); go({ currentTarget: e.submitter }); } }, h('label', { class: 'field' }, h('span', {}, 'Или вставь ссылку'), url),
       h('div', { class: 'row' }, h('span', { class: 'mute' }, 'Только кусок: с'), from, h('span', { class: 'mute' }, 'до'), to, h('button', { class: 'main' }, 'Скачать'), h('button', { type: 'button', title: 'Записывать прямой эфир, пока он идёт', onclick: act(async () => { if (!url.value.trim()) throw new Error('Вставь ссылку на канал или трансляцию'); await api('POST', '/api/sources/url', { url: url.value, live: true, transcribe: tr.checked, streamer: who.value }); url.value = ''; jobsNow(); await draw(); toast('Записываю эфир. Остановить можно в любой момент'); }) }, 'Записать эфир')),
+      h('label', { class: 'field' }, h('span', {}, 'Что это: от этого зависит, как искать моменты'), kind),
       people.length ? h('label', { class: 'field' }, h('span', {}, 'Стример'), who) : h('p', { class: 'mute' }, h('a', { href: '#/streamers' }, 'Заведи карточку стримера'), ', чтобы не обводить вебку в каждом ролике.'),
       h('label', { class: 'check' }, tr, 'Сразу распознать речь для субтитров'),
       h('label', { class: 'check' }, ch, h('span', {}, 'Скачать и чат: по реакциям моменты находятся точнее', h('small', {}, meta.twitch_tool ? 'YouTube и Twitch' : 'YouTube. Для Twitch положи TwitchDownloaderCLI в папку data/bin или добавь файл чата вручную'))), prog)), grid);
   const go = act(async () => {
     const t = i => { if (!i.value.trim()) return null; const v = parseTime(i.value); if (v === null) throw new Error('Время пишется так: 1:23:45'); return v; };
-    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value });
+    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value, kind: kind.value });
     url.value = from.value = to.value = ''; jobsNow(); await draw();
   });
   async function draw() {
@@ -80,8 +82,19 @@ async function materialsPage(root) {
   const top = h('section', {}), low = h('section', { class: 'fons' });
   root.append(top, low);
   await bannersPart(top);
+  const mus = h('section', { class: 'fons' }); root.append(mus); await musicPart(mus);
   const snd = h('section', { class: 'fons' }); root.append(snd); await soundsPart(snd);
   return { refresh: await fonsPart(low) };
+}
+
+async function musicPart(root) {
+  const list = h('div', { class: 'items sfx' });
+  const file = h('input', { type: 'file', accept: '.mp3,.wav,.ogg,.m4a,.flac', multiple: true, class: 'sr', onchange: act(async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await upload(`/api/music/upload?name=${encodeURIComponent(f.name)}`, f); await draw(); }) });
+  root.append(h('h2', {}, 'Музыка'), h('p', { class: 'mute' }, 'Программа сама найдёт ритм и самое сильное место трека. Бери музыку, на которую есть права: чужие треки соцсети узнают и отключают звук.'), h('div', { class: 'row' }, h('label', { class: 'btn' }, 'Загрузить трек', file)), list);
+  async function draw() {
+    fill(list, (await api('GET', '/api/music')).map(m => h('div', { class: 'item' }, h('span', {}, h('b', {}, m.name), h('small', {}, [time(m.duration), m.bpm && `${Math.round(m.bpm)} уд/мин`, m.drop && `сильное место ${time(m.drop)}`].filter(Boolean).join(', '))), h('audio', { src: `/media/music/${m.id}`, controls: true, preload: 'none' }), h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить трек «${m.name}»?`)) { await api('DELETE', `/api/music/${m.id}`); await draw(); } }) }, 'Удалить'))));
+  }
+  await draw();
 }
 
 async function soundsPart(root) {
@@ -240,6 +253,23 @@ async function settingsPage(root) {
       h('details', { open: !ready }, h('summary', {}, ready ? 'Ключи приложения' : 'Как подключить'), h('ol', {}, steps.map(s => h('li', {}, s))), keyForm(fields)));
     const token = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Токен из Graph API Explorer' });
     const K = meta.keys, sys = h('div', {}), disk = await api('GET', '/api/storage'), tune = await api('GET', '/api/tuning'), gb = x => (x / 1e9).toFixed(1) + ' ГБ';
+    const aiCard = () => {
+      const ai = meta.ai, set = (body, what) => act(async () => { meta = await api('POST', '/api/settings', body); toast(what); await draw(); })();
+      const pick = (opts, v, on) => h('select', { onchange: e => on(e.target.value) }, Object.entries(opts).map(([k, t]) => h('option', { value: k, selected: k === v }, t)));
+      return h('section', { class: 'net ai' }, h('h2', {}, 'Нейросети'), h('p', {}, 'По желанию. Смотрят кадры моментов, читают речь и чат, ставят баллы, ищут истории, пишут надписи. Хватит одной, но с двумя-тремя программа делит нагрузку, а если одна не отвечает, берёт другую.'),
+        h('div', { class: 'two' }, h('label', { class: 'field' }, h('span', {}, 'Как работать вместе'), pick(ai.modes, ai.mode, v => set({ ai_mode: v }, 'Режим изменён'))),
+          h('p', { class: 'mute' }, { balance: 'Каждое видео целиком оценивает тот, на кого пока потрачено меньше. Дёшево и ровно.', council: 'Каждый момент оценивают двое, балл средний. Где мнения разошлись, увидишь пометку. Вдвое дороже.', thrift: 'Дешёвая модель отсеивает слабое по тексту, сильная смотрит кадры только лучших.' }[ai.mode])),
+        h('div', { class: 'ais' }, Object.entries(ai.providers).map(([p, x]) => h('div', { class: 'aibox' }, h('h3', {}, x.name, h('small', {}, x.connected ? `в этом месяце $${x.spent.usd.toFixed(2)}, запросов ${x.spent.calls}` : 'не подключён')),
+          keyForm([[x.key, 'Ключ API']]), h('small', {}, 'Создать: ', link(new URL(x.url).host, x.url), '. Подписка в приложении не подходит, нужен отдельный баланс API.'),
+          x.connected && h('div', { class: 'keys' }, h('label', { class: 'field' }, h('span', {}, 'Модель, цена за миллион токенов'), pick(x.models, x.model, v => set({ ai: { [p]: { model: v } } }, 'Модель выбрана'))),
+            h('label', { class: 'field' }, h('span', {}, 'Не тратить больше, $ в месяц'), h('input', { type: 'number', min: 0, step: 1, value: x.limit ?? '', placeholder: 'без лимита', onchange: e => set({ ai: { [p]: { limit: e.target.value } } }, 'Лимит сохранён') })),
+            h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: x.on, onchange: e => set({ ai: { [p]: { on: e.target.checked } } }, e.target.checked ? 'Включено' : 'Выключено') }), 'Использовать'),
+            h('button', { onclick: act(async () => { toast((await api('POST', `/api/ai/${p}/test`)).text); }) }, 'Проверить ключ'))))),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: ai.eyes, onchange: e => set({ ai_eyes: e.target.checked }, 'Сохранено') }), h('span', {}, 'Глаза: показывать кадры моментов', h('small', {}, 'По одной картинке на момент: экран целиком и лицо крупно'))),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: ai.ears, onchange: e => set({ ai_ears: e.target.checked }, 'Сохранено') }), h('span', {}, 'Уши: дать послушать звук', h('small', {}, 'Слышит только GPT Astra. Остальным программа описывает звук словами: смех, крик, голос выше обычного'))),
+        h('details', {}, h('summary', {}, 'Кто что делает'), h('div', { class: 'two' }, Object.entries(ai.tasks).map(([t, n]) => h('label', { class: 'field' }, h('span', {}, n), pick({ '': 'Выбирать самому', ...Object.fromEntries(Object.entries(ai.providers).map(([p, x]) => [p, x.name])) }, ai.chosen[t] || '', v => set({ ai_tasks: { ...ai.chosen, [t]: v } }, 'Сохранено')))))),
+        h('label', { class: 'field' }, h('span', {}, 'Что не брать в ролики'), h('textarea', { rows: 2, value: meta.judge_rules, placeholder: 'Разговоры о политике, личные звонки', onchange: save('judge_rules', 'Сохранено') })));
+    };
     const save = (k, what) => act(async e => { meta = await api('POST', '/api/settings', { [k]: e.target.value }); toast(what); });
     fill(root, h('h1', {}, 'Аккаунты'),
       h('p', { class: 'mute' }, 'Нарезчик публикует через официальные API. Пароли от соцсетей он не спрашивает, ключи и доступы лежат только на этом компьютере, в папке data.'),
@@ -256,12 +286,9 @@ async function settingsPage(root) {
         net('tt', 'Отправляет ролик в черновики, публикуешь в приложении одним нажатием. Полную автопубликацию TikTok даёт только приложениям, прошедшим его аудит.', K.tiktok_client_key && K.tiktok_client_secret, h('a', { class: 'btn main', href: '/oauth/tt/start' }, 'Подключить TikTok'), [
           ['Создай приложение в ', link('TikTok for Developers', 'https://developers.tiktok.com/apps'), ', платформа Desktop.'], 'Добавь продукты Login Kit и Content Posting API, право video.upload.',
           ['В Login Kit укажи адрес возврата: ', copy(meta.redirects.tt)], 'В режиме Sandbox добавь свои аккаунты в тестовые пользователи. Вставь сюда Client key и Client secret.'], [['tiktok_client_key', 'Client key'], ['tiktok_client_secret', 'Client secret']])),
-      h('div', { class: 'nets' }, h('section', { class: 'net' }, h('h2', {}, 'Claude'), h('p', {}, 'По желанию. Оценивает моменты, находит истории, придумывает надписи и описания, разбирает условия заказчиков. Получает только текст: речь и чат, без видео.'),
-        keyForm([['anthropic_key', 'Ключ API из Claude Console']]), h('p', { class: 'mute' }, 'Ключ создаётся на ', link('platform.claude.com', 'https://platform.claude.com/settings/keys'), `. Запросы платные. Потрачено примерно $${meta.claude.spent.toFixed(2)}.`),
-        h('label', { class: 'field' }, h('span', {}, 'Модель'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { claude_model: e.target.value }); toast('Модель выбрана'); }) }, Object.entries(meta.claude.models).map(([k, t]) => h('option', { value: k, selected: k === meta.claude.model }, t)))),
-        h('label', { class: 'field' }, h('span', {}, 'Что не брать в ролики'), h('textarea', { rows: 2, value: meta.judge_rules, placeholder: 'Разговоры о политике, личные звонки', onchange: act(async e => { meta = await api('POST', '/api/settings', { judge_rules: e.target.value }); toast('Сохранено'); }) }))),
+      h('div', { class: 'nets' }, aiCard(),
       h('section', { class: 'net' }, h('h2', {}, 'Мат'), h('p', {}, 'Словарь уже встроен. Сюда допиши слова, которые тоже надо закрывать и запикивать.'), h('textarea', { rows: 3, value: meta.bad_words, 'aria-label': 'Свои слова', placeholder: 'через запятую', onchange: act(async e => { meta = await api('POST', '/api/settings', { bad_words: e.target.value }); toast('Сохранено'); }) })),
-      h('section', { class: 'net' }, h('h2', {}, 'Отбор моментов'), h('label', { class: 'field' }, h('span', {}, 'Порог: ниже этого балла Claude моменты не отмечаются'), h('input', { type: 'number', min: 0, max: 100, value: meta.threshold, onchange: save('threshold', 'Порог сохранён') })),
+      h('section', { class: 'net' }, h('h2', {}, 'Отбор моментов'), h('label', { class: 'field' }, h('span', {}, 'Порог: ниже этого балла моменты не отмечаются'), h('input', { type: 'number', min: 0, max: 100, value: meta.threshold, onchange: save('threshold', 'Порог сохранён') })),
         tune.best && tune.best !== meta.threshold ? h('div', { class: 'warn' }, `По твоим решениям (${tune.count}) лучше подошёл бы порог ${tune.best}. `, h('button', { onclick: act(async () => { meta = await api('POST', '/api/settings', { threshold: tune.best }); toast('Порог изменён'); await draw(); }) }, `Поставить ${tune.best}`)) : h('p', { class: 'mute' }, tune.count < 10 ? `Когда наберётся 10 решений по оценённым моментам, подскажу порог. Сейчас ${tune.count}.` : 'Твои решения совпадают с текущим порогом.'),
         tune.count >= 10 ? h('details', {}, h('summary', {}, 'Что было бы при разных порогах'), h('div', { class: 'scroll' }, h('table', { class: 'tune' }, h('thead', {}, h('tr', {}, ['Порог', 'Годных', 'Лишних', 'Потеряно'].map(t => h('th', {}, t)))), h('tbody', {}, tune.rows.map(r => h('tr', {}, [r.t, r.taken, r.junk, r.lost].map(x => h('td', {}, x)))))))) : null,
         tune.why.length ? h('p', { class: 'mute' }, 'Почему отбрасываешь: ' + tune.why.map(([t, n]) => `${t.toLowerCase()} (${n})`).join(', ')) : null),
