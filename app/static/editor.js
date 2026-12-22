@@ -34,6 +34,10 @@ export async function editor(root, id, meta, clipId) {
 
   fill(root, video,
     h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration)), !src.story && h('label', { class: 'who' }, 'Это ', h('select', { onchange: act(async e => { const film = e.target.value === 'film'; const x = await api('PATCH', `/api/sources/${id}`, { kind: e.target.value }); src.kind = x.kind; if (x.status !== 'ready') { toast('Ищу сцены, это видно в задачах'); dispatchEvent(new Event('jobs')); location.hash = '#/'; } else { toast(film ? 'Моменты теперь по сценам и репликам' : 'Моменты теперь как для стрима'); await reload(); } }) }, [['stream', 'стрим'], ['film', 'фильм, сериал']].map(([k, t]) => h('option', { value: k, selected: k === (src.kind || 'stream') }, t)))),
+      !src.story && h('label', { class: 'who' }, 'Язык ', h('select', { onchange: act(async e => {
+        const x = await api('PATCH', `/api/sources/${id}`, { lang: e.target.value }); src.lang = x.lang; src.heard = x.heard;
+        if (src.transcript === 'ready' && confirm('Распознать речь заново на этом языке? Правки субтитров в роликах останутся.')) { await api('POST', `/api/sources/${id}/transcribe`); src.transcript = 'running'; dispatchEvent(new Event('jobs')); }
+      }) }, [['default', 'по умолчанию'], ...Object.entries(meta.langs).map(([k, t]) => [k, t.toLowerCase()]), ['', src.heard && src.lang === '' ? `сам: ${(meta.langs[src.heard] || src.heard).toLowerCase()}` : 'определить самому']].map(([k, t]) => h('option', { value: k, selected: k === (src.lang ?? 'default') }, t)))),
       !src.story && src.kind !== 'film' && h('label', { class: 'who' }, 'Стример ', h('select', { onchange: act(async e => { await api('PATCH', `/api/sources/${id}`, { streamer: e.target.value || null }); await reload(true); }) }, h('option', { value: '' }, 'не указан'), people.map(x => h('option', { value: x.id, selected: x.id === src.streamer }, x.name))))),
     h('div', { class: 'tape-wrap' }, el.tape),
     h('div', { class: 'work' }, h('div', { class: 'side' }, el.left, el.checks), stageBox, right));
@@ -210,7 +214,7 @@ export async function editor(root, id, meta, clipId) {
   function build(spec, title) {
     const chosen = src.clips.length && !src.showMoments ? src.clips : src.moments.map((m, i) => ({ ...m, off: !picked.has(i) }));
     building = storyForm({
-      spec, title, parent: src, rubrics: meta.rubrics,
+      spec, title, parent: src, rubrics: mainLang() === 'ru' ? meta.rubrics : meta.rubrics_en,
       candidates: chosen.map(c => ({ start: c.start, end: c.end, label: c.title || c.text || '', on: !c.off })),
       play: p => peek({ start: p.start, end: p.end }),
       close: () => { building = null; if (!clip && src.clips.length) open(src.clips[0]); else list(); },
@@ -225,7 +229,7 @@ export async function editor(root, id, meta, clipId) {
   }
   async function rebuild() {
     const parent = await api('GET', `/api/sources/${src.parent}`).catch(() => { throw new Error('Исходное видео удалено, историю уже не пересобрать'); });
-    building = storyForm({ spec: src.story, title: '', parent, edit: true, rubrics: meta.rubrics, candidates: src.story.parts.map(p => ({ ...p, label: '', on: true })),
+    building = storyForm({ spec: src.story, title: '', parent, edit: true, rubrics: mainLang() === 'ru' ? meta.rubrics : meta.rubrics_en, candidates: src.story.parts.map(p => ({ ...p, label: '', on: true })),
       close: () => { building = null; list(); },
       submit: async body => { await save.flush(); await api('PUT', `/api/sources/${id}/story`, { ...body, settings: { ads: src.story.ads, split: { face: src.story.cam || [0, 0, 1, 1] }, layout: src.story.cam ? 'split' : 'blur' } });
         dispatchEvent(new Event('jobs')); toast('Пересобираю историю'); location.hash = '#/'; } });
@@ -442,6 +446,12 @@ export async function editor(root, id, meta, clipId) {
   }
 
   const fontPick = o => h('div', { class: 'field' }, h('span', {}, 'Шрифт'), choice(Object.fromEntries(Object.entries(FONTS).map(([k, f]) => [k, f.name])), o, 'font'));
+  const mainLang = () => src.heard || src.lang || people.find(x => x.id === src.streamer)?.lang || meta.language || 'ru';
+  function translation() { // такой же ролик для зрителей на другом языке
+    const now = clip.lang || mainLang(), to = h('select', { 'aria-label': 'На какой язык' }, Object.entries(meta.langs).filter(([k]) => k !== now).map(([k, t]) => h('option', { value: k, selected: k === (now === 'ru' ? 'en' : 'ru') }, t)));
+    return h('details', {}, h('summary', {}, 'Сделать такой же на другом языке'), h('p', { class: 'mute' }, 'Появится копия ролика: субтитры, надпись, концовка, название и описание на новом языке. Голос останется прежним. Нужна подключённая нейросеть.'),
+      h('div', { class: 'row' }, to, h('button', { onclick: act(async () => { await save.flush(); toast('Перевожу, это до минуты'); const c = await api('POST', `/api/clips/${clip.id}/translate`, { to: to.value }); src.clips.push({ ...c, settings: merge(meta.defaults, c.settings) }); await open(src.clips.at(-1)); toast('Готово: проверь перевод во вкладке «Субтитры»'); }) }, 'Перевести')));
+  }
   const textStyle = o => [
     fontPick(o),
     range('Размер', o, 'size', 50, 220, 2, v => v),
@@ -458,7 +468,7 @@ export async function editor(root, id, meta, clipId) {
     const inputs = [];
     const send = act(async () => { await save.flush(); stage.chunks = await api('PUT', `/api/clips/${clip.id}/captions`, { texts: inputs.map(i => i.value) }); clip.settings.captions.chunks = stage.chunks; clip.status = 'draft'; bar(); });
     const mat = S().mat;
-    return [toggle('Показывать субтитры', o, 'on', panel), toggle('Закрывать мат звёздочками', mat, 'mask'),
+    return [toggle('Показывать субтитры', o, 'on', panel), translation(), toggle('Закрывать мат звёздочками', mat, 'mask'),
       h('div', { class: 'field' }, h('span', {}, 'Запикивать мат в звуке'), choice({ youtube: 'Отдельная версия для YouTube', always: 'Всегда', off: 'Нет' }, mat, 'clean')), o.on && [...textStyle(o), toggle('Заглавными буквами', o, 'upper'),
       h('div', { class: 'field' }, h('span', {}, 'Текст: поправь ошибки, пустую строку не покажем')),
       stage.chunks.length ? h('div', { class: 'lines' }, stage.chunks.map(c => { const i = h('input', { value: c.text, onfocus: () => { stage.stop(); stage.seekSource(c.s + .05); }, onchange: send }); inputs.push(i); return h('label', {}, h('small', {}, time(Math.max(0, (c.s - clip.start) / stage.speed), true)), i); }))

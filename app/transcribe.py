@@ -9,6 +9,7 @@ from . import config, media
 
 MODELS = {"tiny": "самая быстрая, много ошибок", "base": "быстрая", "small": "баланс", "medium": "точная, медленная",
           "large-v3-turbo": "самая точная, нужна видеокарта или терпение"}
+LANGS = {"ru": "Русский", "en": "Английский", "es": "Испанский", "pt": "Португальский", "de": "Немецкий", "uk": "Украинский", "kk": "Казахский"}
 _lock = threading.Lock()
 _model = (None, None)
 
@@ -25,6 +26,11 @@ def _load(name: str):
                 m = WhisperModel(name, device="cpu", compute_type="int8", download_root=str(config.MODELS))
             _model = (name, m)
         return _model[1]
+
+
+def best(model: str, language: str | None) -> str:
+    """Для английского у маленьких моделей есть отдельная версия того же размера, она точнее."""
+    return f"{model}.en" if language == "en" and model in ("tiny", "base", "small") else model
 
 
 RATE = 16000
@@ -59,10 +65,16 @@ def _parts(path: Path, seconds: int = 600):
 
 
 def words(path: Path, duration: float, model: str = "small", language: str | None = None,
-          on_progress=None, cancelled=None, hints: str = "") -> list[dict]:
-    m = _load(model)
-    out = []
+          on_progress=None, cancelled=None, hints: str = "", on_lang=None) -> list[dict]:
+    """on_lang(код) — какой язык услышали. Язык определяем один раз по началу записи, а не на каждом куске заново."""
+    m, out = None, []
     for offset, audio in _parts(path):
+        if m is None:
+            if not language:
+                language = _load(model).detect_language(audio, vad_filter=True, language_detection_segments=4)[0]
+            if on_lang:
+                on_lang(language)
+            m = _load(best(model, language))
         segments, _ = m.transcribe(audio, language=language or None, word_timestamps=True, vad_filter=True, hotwords=hints or None,
                                    beam_size=1 if model in ("tiny", "base") else 5)
         for seg in segments:

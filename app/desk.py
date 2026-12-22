@@ -12,7 +12,7 @@ from . import config, db, live, llm, media, render, rules, tasks
 
 REASONS = {"skuchno": "Скучно", "neponyatno": "Непонятно без контекста", "otrezok": "Не тот отрезок", "povtor": "Повтор", "nelzya": "Нельзя публиковать"}
 STREAMER = {"name": "", "url": "", "description": "", "ne_brat": "", "face": None, "ads": [], "words": [], "ignore_chat": [], "template": None,
-            "no_banner": False, "watch": False, "min_score": None, "per_stream": None}
+            "no_banner": False, "watch": False, "auto": False, "lang": None, "min_score": None, "per_stream": None}
 ACCENTS = ("#ffd700", "#7cff4f", "#4fe3ff", "#ff5fa2", "#ff8a3d")
 FONTS = ("montserrat", "rubik", "unbounded")
 
@@ -33,6 +33,10 @@ def clean_streamer(body: dict) -> dict:
             v = [str(x).strip()[:60] for x in v or [] if str(x).strip()][:60]
         elif isinstance(d, str):
             v = str(v or "").strip()[:1500]
+        elif k == "lang":
+            from .transcribe import LANGS
+
+            v = v if v in LANGS else None
         elif k == "template":
             v = v if v and db.get("templates", str(v)) else None
         else:

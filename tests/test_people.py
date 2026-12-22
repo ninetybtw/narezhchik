@@ -126,7 +126,7 @@ def test_judge_mixes_scores_and_ignores_wild_borders(claude):
 
 def test_titles_flag_unproven(claude):
     claude.answer = {"variants": [{"text": "Слил *весь баланс*", "proof": "слил весь баланс"}, {"text": "Проиграл *лям*", "proof": "проиграл миллион"},
-                                  {"text": "x", "proof": ""}], "caption": "к", "hashtags": ["#строго", "cs 2"]}
+                                  {"text": "x", "proof": ""}], "cover": "Обложка", "caption": "к", "hashtags": ["#строго", "cs 2"]}
     r = brain.titles(W, "", [], "С")
     assert [v["ok"] for v in r["variants"]] == [True, False, False] and r["hashtags"] == ["#строго", "#cs2"]
 

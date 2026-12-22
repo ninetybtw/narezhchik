@@ -132,7 +132,7 @@ def loudness(path: Path, cancelled=None) -> np.ndarray:
 # Слова-маркеры эмоций и поворотов: усиливают момент, если есть расшифровка
 HOT = re.compile(
     r"(а{3,}|о{3,}|ха(ха)+|ору|жесть|капец|офиге|охре|пипец|нифига|смотри|прикол|секрет|никогда|почему|представь|"
-    r"\bwow\b|omg|insane|crazy|no way|secret|never|\bwhy\b|\bwhat\b)", re.I)
+    r"\bwow\b|omg|insane|crazy|no way|secret|never|\bwhy\b|\bwhat\b|\bholy\b|clutch|unreal|unbeliev|imagine|\bbruh\b|\bdamn\b|\bjesus\b|\blmao\b|\bwtf\b|\bha(?:ha)+\b|\bno{3,}\b|\ba{4,}\b)", re.I)
 
 
 def _smooth(x: np.ndarray, sec: float) -> np.ndarray:

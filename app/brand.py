@@ -94,8 +94,9 @@ def add_font(data: bytes, title: str) -> dict:
         chars, os2, upm = f.getBestCmap() or {}, f["OS/2"], f["head"].unitsPerEm
     except (TTLibError, KeyError, OSError, AssertionError, ValueError) as e:
         raise media.MediaError("Файл не похож на шрифт. Подойдут .ttf и .otf") from e
-    if not all(ord(c) in chars for c in "АЯаяё"):
-        raise media.MediaError("В этом шрифте нет русских букв")
+    latin = not all(ord(c) in chars for c in "АЯаяё")
+    if latin and not all(ord(c) in chars for c in "AZaz09"):
+        raise media.MediaError("В этом шрифте нет ни русских, ни английских букв")
     if os2.fsType & 0x0002 and not os2.fsType & 0x000C:
         raise media.MediaError("Автор шрифта запретил встраивать его в видео. Возьми другой")
     if "fvar" in f:
@@ -105,7 +106,7 @@ def add_font(data: bytes, title: str) -> dict:
                 for a in f["fvar"].axes}
         f = instantiateVariableFont(f, axes)  # берём жирное начертание
         os2 = f["OS/2"]
-    x = db.insert("fonts", {"name": title[:60]})
+    x = db.insert("fonts", {"name": title[:60] + (" (только латиница)" if latin else ""), "latin": latin})
     name = f"Narezchik {x['id']}"
     for r in list(f["name"].names):
         if r.nameID in (1, 2, 3, 4, 6, 16, 17, 21, 22, 25):

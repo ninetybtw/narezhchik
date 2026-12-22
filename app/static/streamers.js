@@ -16,7 +16,7 @@ export async function streamersPage(root, meta, jobs) {
   }
   function show(s) {
     const box = h('div', { class: 'vods' });
-    const know = [s.face && 'рамка вебки', s.ads?.length && `закрыто рекламы: ${s.ads.length}`, s.template && 'шаблон', s.description && 'начало описания', s.words?.length && `подсказок для речи: ${s.words.length}`].filter(Boolean);
+    const know = [s.face && 'рамка вебки', s.ads?.length && `закрыто рекламы: ${s.ads.length}`, s.template && 'шаблон', s.lang && `язык: ${meta.langs[s.lang].toLowerCase()}`, s.description && 'начало описания', s.words?.length && `подсказок для речи: ${s.words.length}`].filter(Boolean);
     fill(right, h('h1', {}, s.name), s.url && h('p', {}, h('a', { href: s.url, target: '_blank', rel: 'noopener' }, s.url)),
       h('p', {}, know.length ? `Помню: ${know.join(', ')}.` : 'Пока ничего не запомнено. Открой ролик с этим стримером, обведи вебку и нажми «Запомнить для стримера».'),
       s.no_banner && h('p', { class: 'warn' }, 'Программа этого стримера не платит за ролики с чужим баннером.'), s.ne_brat && h('p', {}, h('b', {}, 'Не брать: '), s.ne_brat),
@@ -35,7 +35,7 @@ export async function streamersPage(root, meta, jobs) {
       h('span', {}, h('b', {}, v.title), h('small', {}, [v.date && new Date(v.date * 1000).toLocaleDateString('ru'), v.duration && time(v.duration), v.have && 'уже скачана'].filter(Boolean).join(', ')))))), go] : h('p', { class: 'mute' }, 'Записей на канале не нашлось.'));
   }
   function edit(d) {
-    const v = { name: '', url: '', description: '', ne_brat: '', words: [], ignore_chat: [], template: null, no_banner: false, min_score: null, per_stream: null, ...d };
+    const v = { name: '', url: '', description: '', ne_brat: '', words: [], ignore_chat: [], template: null, lang: null, no_banner: false, min_score: null, per_stream: null, ...d };
     const f = (t, el, hint) => h('label', { class: 'field' }, h('span', {}, t), el, hint && h('small', {}, hint)), text = (k, area, ph) => h(area ? 'textarea' : 'input', { value: v[k], rows: 2, placeholder: ph || '', oninput: e => { v[k] = e.target.value; } });
     const words = (k, ph) => h('input', { value: v[k].join(', '), placeholder: ph, oninput: e => { v[k] = e.target.value.split(','); } }), num = (k, ph) => h('input', { type: 'number', min: 1, max: 100, value: v[k] ?? '', placeholder: ph, oninput: e => { v[k] = e.target.value || null; } });
     fill(right, h('h1', {}, d.id ? `Изменить: ${d.name}` : 'Новый стример'),
@@ -43,6 +43,7 @@ export async function streamersPage(root, meta, jobs) {
         f('Начало описания поста', text('description', true, 'twitch.tv/strogo #строго')), f('Что не брать', text('ne_brat', true, 'Разговоры о семье'), 'Читают нейросети, когда оценивают моменты'),
         f('Имена и сленг', words('words', 'Строго, дроп, апгрейд'), 'Подсказка для распознавания речи'), f('Кого не считать в чате', words('ignore_chat', 'ники ботов и модераторов')),
         f('Шаблон оформления', h('select', { onchange: e => { v.template = e.target.value || null; } }, h('option', { value: '' }, 'Без шаблона'), templates.map(t => h('option', { value: t.id, selected: t.id === v.template }, t.name)))),
+        f('Язык', h('select', { onchange: e => { v.lang = e.target.value || null; } }, [['', 'Как в настройках'], ...Object.entries(meta.langs)].map(([k, t]) => h('option', { value: k, selected: k === (v.lang || '') }, t))), 'На нём распознаётся речь и пишутся надписи'),
         f('Моментов с одного эфира', num('per_stream', 'сколько найдётся')), f('Минимальный балл', num('min_score', `как в настройках, ${meta.threshold}`))),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.no_banner, onchange: e => { v.no_banner = e.target.checked; } }), 'Его программа не принимает чужие баннеры'),
       h('div', { class: 'row' }, h('button', { class: 'main', onclick: act(async () => { const { id, created, face, ads, watch, hold, ...body } = v; const r = id ? await api('PATCH', `/api/streamers/${id}`, body) : await api('POST', '/api/streamers', body); await reload(r.id); toast('Карточка сохранена'); }) }, 'Сохранить'),

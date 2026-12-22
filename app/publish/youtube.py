@@ -78,7 +78,8 @@ def metadata(post: dict, now: float | None = None) -> dict:
         status["privacyStatus"] = "private"  # publishAt работает только у приватных
         status["publishAt"] = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"snippet": {"title": clean(post.get("title") or "Shorts", 100),
-                        "description": clean(post.get("description") or "", 4900), "categoryId": "20"},
+                        "description": clean(post.get("description") or "", 4900), "categoryId": "20",
+                        **({"defaultLanguage": post["lang"]} if post.get("lang") else {}), **({"defaultAudioLanguage": post["speech"]} if post.get("speech") else {})},
             "status": status, "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(post.get("paid"))}}
 
 

@@ -93,7 +93,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created", "parent", "streamer", "live", "kind")
+            "url", "created", "parent", "streamer", "live", "kind", "lang", "heard")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -101,10 +101,10 @@ def sources():
 
 
 @app.put("/api/sources/upload")
-async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = "", kind: str = "stream"):
+async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = "", kind: str = "stream", lang: str = "default"):
     title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
     s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe,
-                              "streamer": known_streamer(streamer), "kind": "film" if kind == "film" else "stream"})
+                              "streamer": known_streamer(streamer), "kind": "film" if kind == "film" else "stream", **known_lang(lang)})
     folder = tasks.src_dir(s["id"])
     folder.mkdir(parents=True)
     try:
@@ -128,14 +128,14 @@ def url_source(body: dict = Body()):
         if any(s["status"] == "live" and s.get("url") == url for s in db.all("sources")):
             raise HTTPException(409, "Этот эфир уже записывается")
         name = (db.get("streamers", who) or {}).get("name") if who else live.twitch_login(url)
-        return tasks.start_live(url, f"{name or url}, эфир {time.strftime('%d.%m %H:%M')}", who, bool(body.get("transcribe")))
+        return tasks.start_live(url, f"{name or url}, эфир {time.strftime('%d.%m %H:%M')}", who, bool(body.get("transcribe")), known_lang(body.get("lang")))
     a, b = body.get("from"), body.get("to")
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
     s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
                               "want_text": bool(body.get("transcribe")),
                               "want_chat": bool(body.get("chat")), "streamer": who,
-                              "kind": "film" if body.get("kind") == "film" else "stream"})
+                              "kind": "film" if body.get("kind") == "film" else "stream", **known_lang(body.get("lang"))})
     tasks.src_dir(s["id"]).mkdir(parents=True)
     jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")), chat=bool(body.get("chat")))
     return s
@@ -196,6 +196,11 @@ def start_transcribe(id: str):
         jobs.add("transcribe", id, s["title"])
 
 
+def known_lang(x) -> dict:
+    """«default» — как у стримера или в настройках, пустая строка — определить самому."""
+    return {"lang": x} if x == "" or x in transcribe.LANGS else {}
+
+
 def known_streamer(id) -> str | None:
     return id if id and db.get("streamers", str(id)) else None
 
@@ -206,6 +211,9 @@ def patch_source(id: str, body: dict = Body()):
     ch = {}
     if "streamer" in body:
         ch["streamer"] = known_streamer(body["streamer"])
+    if "lang" in body and not s.get("story"):
+        ch.update(known_lang(body["lang"]) or {"lang": None}, heard=None)
+        db.update("sources", id, **ch)
     if body.get("kind") in ("film", "stream") and body["kind"] != (s.get("kind") or "stream") and s["status"] == "ready" and not s.get("story"):
         ch["kind"] = body["kind"]
         if body["kind"] == "film" and not tasks.seen_through(id):
@@ -301,7 +309,7 @@ def suggest_story(id: str):
         raise HTTPException(400, "Сначала распознай речь: историю ищем по словам")
     if len(s.get("moments") or []) < 2:
         raise HTTPException(400, "Для истории нужно хотя бы два момента")
-    return brain.find_story(s["moments"], tasks.words_of(id), tasks.lagged_chat(s), s["duration"], s["title"])
+    return brain.find_story(s["moments"], tasks.words_of(id), tasks.lagged_chat(s), s["duration"], s["title"], tasks.lang_of(s))
 
 
 @app.post("/api/sources/{id}/story")
@@ -334,7 +342,7 @@ def change_story(id: str, body: dict = Body()):
 
 def story_spec(parent: dict, body: dict) -> dict:
     spec = story.check_spec(body, parent["duration"])
-    spec["rubric"] = str(body.get("rubric") or "")[:80]
+    spec["rubric"], spec["lang"] = str(body.get("rubric") or "")[:80], tasks.lang_of(parent)
     if len(spec["parts"]) < 2:
         raise HTTPException(400, "Для истории нужно хотя бы два куска")
     st = render.merge(render.DEFAULTS, body.get("settings"))
@@ -470,6 +478,8 @@ def apply_style(id: str):
         st["follow"], st["music"]["start"] = own["follow"], own["music"]["start"] if own["music"]["id"] == st["music"]["id"] else st["music"]["start"]
         if st["fon"]["id"] == own["fon"]["id"]:
             st["fon"]["start"] = own["fon"]["start"]
+        if o.get("lang") != c.get("lang"):  # у перевода концовка на своём языке
+            st["outro"]["text"] = own["outro"]["text"]
         db.update("clips", o["id"], settings=st, status="draft", error=None)
         n += 1
     return {"count": n}
@@ -508,19 +518,15 @@ def edit_captions(id: str, body: dict = Body()):
 @app.post("/api/clips/{id}/ideas")
 def clip_ideas(id: str):
     """Три надписи, подпись к посту и хештеги от Claude."""
-    c = need("clips", id)
-    s = need("sources", c["source_id"])
-    words = [w for w in tasks.words_of(s["id"]) if not w.get("x")]
-    inside = [w for w in words if w["e"] > c["start"] and w["s"] < c["end"]]
-    if not inside:
-        raise HTTPException(400, "Сначала распознай речь: историю ищем по словам")
-    before = " ".join(w["w"] for w in words if c["start"] - 60 <= w["s"] < c["start"])
-    msgs = [m for m in tasks.lagged_chat(s) if c["start"] <= m["t"] <= c["end"] + 5]
-    who = tasks.streamer_of(s)
-    sheet = None
-    if db.setting("ai_eyes", True) and tasks.src_file(s).exists():
-        sheet = senses.frames(tasks.src_file(s), {**c, "peak": c["start"] + tasks.loud_peak(c)}, who.get("face"), s["duration"])
-    return brain.titles(inside, before, msgs, who.get("name") or s["title"], sheet, s.get("kind") or "stream")
+    return tasks.ideas(need("clips", id))
+
+
+@app.post("/api/clips/{id}/translate")
+def translate_clip(id: str, body: dict = Body()):
+    need("clips", id)
+    if body.get("to") not in transcribe.LANGS:
+        raise HTTPException(400, "Выбери язык")
+    return tasks.translate_clip(id, body["to"])
 
 
 @app.post("/api/check")
@@ -948,7 +954,7 @@ def tuning():
 def rubric(body: dict = Body()):
     s = need("sources", str(body.get("source_id") or ""))
     who, t = tasks.streamer_of(s), str(body.get("rubric") or "")
-    return {"title": story.rubric(t, who.get("name") or "", body.get("counter"), desk.series_day(who.get("id"), t))}
+    return {"title": story.rubric(t, who.get("name") or "", body.get("counter"), desk.series_day(who.get("id"), t), tasks.lang_of(s))}
 
 
 @app.get("/api/doctor")
@@ -1054,7 +1060,7 @@ def meta():
     return {"profiles": rules.cards(), "defaults": render.DEFAULTS, "overlays": overlays.STYLES, "key": banners.KEY,
             "fon_modes": fon.MODES, "fon_palettes": sorted(fon.PALETTES), "bad_words": db.setting("bad_words", ""),
             "judge_rules": db.setting("judge_rules", ""), "threshold": db.setting("threshold", 60), "reasons": desk.REASONS,
-            "rubrics": db.setting("rubrics", story.RUBRICS), "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
+            "rubrics": db.setting("rubrics", story.RUBRICS), "rubrics_en": story.RUBRICS_EN, "langs": transcribe.LANGS, "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
             "punch": render.PUNCH, "twitch_tool": bool(tasks.twitch_tool()),
             "ai": llm.state(), "punch_beat": render.BEAT, "grades": {k: {"name": n, "m": m} for k, (n, m) in brand.GRADES.items()},
             "fonts": font_list(), "quality": db.setting("quality", "normal"), "source_res": db.setting("source_res", 1080),
@@ -1098,7 +1104,7 @@ def save_settings(body: dict = Body()):
         db.set_setting("quality", body["quality"])
     if str(body.get("source_res")) in ("1080", "1440", "2160"):
         db.set_setting("source_res", int(body["source_res"]))
-    if body.get("language") in ("ru", "en", ""):
+    if body.get("language") == "" or body.get("language") in transcribe.LANGS:
         db.set_setting("language", body["language"])
     return meta()
 
@@ -1219,7 +1225,8 @@ def create_posts(body: dict = Body()):
             "clip_id": clip["id"], "account_id": acc["id"], "platform": acc["platform"], "account_name": acc["name"],
             "title": str(it.get("title") or "")[:300], "description": str(it.get("description") or "")[:5000],
             "privacy": it.get("privacy"), "paid": bool(it.get("paid")), "scheduled_at": when,
-            "live_at": when if remote else None, "profile": clip["settings"].get("profile"), "status": "scheduled"})
+            "live_at": when if remote else None, "profile": clip["settings"].get("profile"), "status": "scheduled",
+            "speech": tasks.lang_of(db.get("sources", clip["source_id"])), "lang": clip.get("lang") or tasks.lang_of(db.get("sources", clip["source_id"]))})
         if remote or not when:
             tasks.enqueue_post(p)
         out.append(p["id"])

@@ -27,6 +27,7 @@ async function route() {
   } catch (e) { if (mine === turn) fill(main, h('p', { class: 'err' }, e.message)); }
 }
 
+const langPick = (v, on) => h('select', { 'aria-label': 'Язык видео', onchange: e => on(e.target.value) }, [['default', 'Как у стримера или в настройках'], ...Object.entries(meta.langs), ['', 'Определить самому']].map(([k, t]) => h('option', { value: k, selected: k === v }, t)));
 // ---------- видео ----------
 const SRC = { uploading: 'Загружается', queued: 'В очереди', downloading: 'Скачивается', analyzing: 'Разбирается', live: 'Идёт запись эфира', archived: 'Запись удалена, ролики остались', error: 'Не получилось' };
 async function videosPage(root) {
@@ -36,6 +37,7 @@ async function videosPage(root) {
   const people = await api('GET', '/api/streamers'), who = h('select', { 'aria-label': 'Стример' }, h('option', { value: '' }, 'Не указан'), people.map(p => h('option', { value: p.id, selected: p.id === localStorage.who }, p.name)));
   who.onchange = () => { localStorage.who = who.value; };
   const kind = h('select', { 'aria-label': 'Что за видео' }, h('option', { value: 'stream' }, 'Стрим, ролик, подкаст'), h('option', { value: 'film' }, 'Фильм или сериал'));
+  const lang = langPick(localStorage.lang ?? 'default', v => { localStorage.lang = v; });
   const from = h('input', { class: 'tc', placeholder: '0:00', 'aria-label': 'Скачать с' }), to = h('input', { class: 'tc', placeholder: 'конец', 'aria-label': 'Скачать до' });
   const ch = h('input', { type: 'checkbox', checked: localStorage.ch === '1', onchange: () => { localStorage.ch = ch.checked ? '1' : '0'; } });
   const prog = h('div', { class: 'up' });
@@ -43,7 +45,7 @@ async function videosPage(root) {
     for (const f of files) {
       const line = h('p', {}, f.name, h('progress', { max: 1, value: 0 }));
       prog.append(line);
-      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}&streamer=${who.value}&kind=${kind.value}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
+      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}&streamer=${who.value}&kind=${kind.value}&lang=${lang.value}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
       line.remove(); jobsNow(); await draw();
     }
   };
@@ -52,14 +54,15 @@ async function videosPage(root) {
   for (const n of ['dragover', 'dragleave', 'drop']) drop.addEventListener(n, e => { e.preventDefault(); drop.classList.toggle('over', n === 'dragover'); if (n === 'drop') send([...e.dataTransfer.files]); });
   root.append(h('section', { class: 'intake' }, drop,
     h('form', { class: 'link', onsubmit: e => { e.preventDefault(); go({ currentTarget: e.submitter }); } }, h('label', { class: 'field' }, h('span', {}, 'Или вставь ссылку'), url),
-      h('div', { class: 'row' }, h('span', { class: 'mute' }, 'Только кусок: с'), from, h('span', { class: 'mute' }, 'до'), to, h('button', { class: 'main' }, 'Скачать'), h('button', { type: 'button', title: 'Записывать прямой эфир, пока он идёт', onclick: act(async () => { if (!url.value.trim()) throw new Error('Вставь ссылку на канал или трансляцию'); await api('POST', '/api/sources/url', { url: url.value, live: true, transcribe: tr.checked, streamer: who.value }); url.value = ''; jobsNow(); await draw(); toast('Записываю эфир. Остановить можно в любой момент'); }) }, 'Записать эфир')),
+      h('div', { class: 'row' }, h('span', { class: 'mute' }, 'Только кусок: с'), from, h('span', { class: 'mute' }, 'до'), to, h('button', { class: 'main' }, 'Скачать'), h('button', { type: 'button', title: 'Записывать прямой эфир, пока он идёт', onclick: act(async () => { if (!url.value.trim()) throw new Error('Вставь ссылку на канал или трансляцию'); await api('POST', '/api/sources/url', { url: url.value, live: true, transcribe: tr.checked, streamer: who.value, lang: lang.value }); url.value = ''; jobsNow(); await draw(); toast('Записываю эфир. Остановить можно в любой момент'); }) }, 'Записать эфир')),
       h('label', { class: 'field' }, h('span', {}, 'Что это: от этого зависит, как искать моменты'), kind),
+      h('label', { class: 'field' }, h('span', {}, 'На каком языке говорят'), lang),
       people.length ? h('label', { class: 'field' }, h('span', {}, 'Стример'), who) : h('p', { class: 'mute' }, h('a', { href: '#/streamers' }, 'Заведи карточку стримера'), ', чтобы не обводить вебку в каждом ролике.'),
       h('label', { class: 'check' }, tr, 'Сразу распознать речь для субтитров'),
       h('label', { class: 'check' }, ch, h('span', {}, 'Скачать и чат: по реакциям моменты находятся точнее', h('small', {}, meta.twitch_tool ? 'YouTube и Twitch' : 'YouTube. Для Twitch положи TwitchDownloaderCLI в папку data/bin или добавь файл чата вручную'))), prog)), grid);
   const go = act(async () => {
     const t = i => { if (!i.value.trim()) return null; const v = parseTime(i.value); if (v === null) throw new Error('Время пишется так: 1:23:45'); return v; };
-    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value, kind: kind.value });
+    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value, kind: kind.value, lang: lang.value });
     url.value = from.value = to.value = ''; jobsNow(); await draw();
   });
   async function draw() {
@@ -92,7 +95,7 @@ async function materialsPage(root) {
 async function fontsPart(root) {
   const list = h('div', { class: 'items sfx' });
   const file = h('input', { type: 'file', accept: '.ttf,.otf', multiple: true, class: 'sr', onchange: act(async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await api('PUT', `/api/fonts/upload?name=${encodeURIComponent(f.name)}`, f); await draw(); }) });
-  root.append(h('h2', {}, 'Свои шрифты'), h('p', { class: 'mute' }, 'Файл .ttf или .otf с русскими буквами. Появится рядом со встроенными во вкладках «Субтитры», «Текст» и «Бренд». Логотип загружается прямо в ролике, во вкладке «Бренд».'), h('div', { class: 'row' }, h('label', { class: 'btn' }, 'Загрузить шрифт', file)), list);
+  root.append(h('h2', {}, 'Свои шрифты'), h('p', { class: 'mute' }, 'Файл .ttf или .otf. Для русских роликов нужны русские буквы. Появится рядом со встроенными во вкладках «Субтитры», «Текст» и «Бренд». Логотип загружается прямо в ролике, во вкладке «Бренд».'), h('div', { class: 'row' }, h('label', { class: 'btn' }, 'Загрузить шрифт', file)), list);
   async function draw() {
     const fs = await api('GET', '/api/fonts');
     await ownFonts(fs);
@@ -201,7 +204,8 @@ async function publishPage(root) {
       n > 2 && o.when === 'now' && h('p', { class: 'mute' }, 'Новым аккаунтам хватит одного-двух роликов в день. Остальные лучше поставить в расписание.'),
       dup.length ? h('p', { class: 'warn' }, `Один и тот же ролик уйдёт в несколько аккаунтов ${dup.map(k => NET[k]).join(' и ')}. За дубли соцсети режут охваты и банят. Лучше раздать разным аккаунтам разные ролики.`) : '',
       h('div', { class: 'choice' }, [['now', 'Сейчас'], ['plan', 'По расписанию']].map(([k, t]) => h('button', { 'aria-pressed': String(o.when === k), onclick: () => { o.when = k; drawForm(); } }, t))),
-      ...(o.when === 'plan' ? [h('label', { class: 'field' }, h('span', {}, 'Первый ролик'), h('input', { type: 'datetime-local', value: o.at, onchange: e => { o.at = e.target.value; } })),
+      ...(o.when === 'plan' ? [h('label', { class: 'field' }, h('span', {}, 'Первый ролик'), h('input', { type: 'datetime-local', value: o.at, onchange: e => { o.at = e.target.value; drawForm(); } })),
+        o.at && h('p', { class: 'mute' }, `В Нью-Йорке будет ${new Date(o.at).toLocaleString('ru', { timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit' })}, в Лос-Анджелесе ${new Date(o.at).toLocaleString('ru', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit' })}.`),
         chosen.length > 1 && h('label', { class: 'field' }, h('span', {}, 'Следующие через, часов'), h('input', { type: 'number', min: .5, step: .5, value: o.gap, onchange: e => { o.gap = +e.target.value; } })),
         h('p', { class: 'mute' }, 'Публичные ролики для YouTube выйдут сами. Для Instagram и TikTok Нарезчик должен быть запущен в это время.')].filter(Boolean) : []),
       h('button', { class: 'main', disabled: !n, onclick: act(async () => {
@@ -318,7 +322,7 @@ async function settingsPage(root) {
         h('label', { class: 'field' }, h('span', {}, 'Как собирать ролики'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { quality: e.target.value }); toast('Сохранено'); }) }, [['normal', 'Обычно: быстрее'], ['best', 'Максимум: дольше, мелкие детали чище']].map(([k, t]) => h('option', { value: k, selected: k === meta.quality }, t))))),
       h('section', { class: 'net speech' }, h('h2', {}, 'Распознавание речи'), h('div', { class: 'row' },
         h('label', { class: 'field' }, h('span', {}, 'Модель'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { whisper_model: e.target.value }); toast('Модель выбрана'); }) }, Object.entries(meta.models).map(([k, t]) => h('option', { value: k, selected: k === meta.model }, `${k}: ${t}`)))),
-        h('label', { class: 'field' }, h('span', {}, 'Язык видео'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { language: e.target.value }); toast('Язык выбран'); }) }, [['ru', 'Русский'], ['en', 'Английский'], ['', 'Определять самому']].map(([k, t]) => h('option', { value: k, selected: k === (meta.language || '') }, t))))))));
+        h('label', { class: 'field' }, h('span', {}, 'Язык видео, если не указан у самого видео'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { language: e.target.value }); toast('Язык выбран'); }) }, [...Object.entries(meta.langs), ['', 'Определять самому']].map(([k, t]) => h('option', { value: k, selected: k === (meta.language || '') }, t))))))));
   }
   await draw();
 }

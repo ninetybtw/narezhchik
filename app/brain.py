@@ -23,7 +23,8 @@ SCHEMAS = {
     "istoriya": obj(story={"anyOf": [obj(
         parts=arr(obj(id=S, start=N, end=N)), peak=obj(start=N, end=N), title=S,
         counter={"anyOf": [obj(label=S, unit=S, points=arr(obj(t=N, v=N, proof=S))), {"type": "null"}]}, question=S), {"type": "null"}]}, reason=S),
-    "sut": obj(variants=arr(obj(text=S, proof=S)), caption=S, hashtags=arr(S)),
+    "sut": obj(variants=arr(obj(text=S, proof=S)), cover=S, caption=S, hashtags=arr(S)),
+    "perevod": obj(lines=arr(obj(id=I, text=S)), hook=S, outro=S, title=S, description=S),
     "kartochka": obj(card=obj(
         name=S, kind={"type": "string", "enum": ["banner", "streamer"]}, platforms=arr({"type": "string", "enum": ["tt", "ig", "yt"]}),
         games=arr(S), min_area=maybe(N), min_width=maybe(N), native_min=B,
@@ -64,7 +65,7 @@ def score(r: dict) -> int:
 
 
 def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "", on_progress=None, senses: list[dict] | None = None,
-          kind: str = "stream") -> list[dict]:
+          kind: str = "stream", lang: str = "ru", taste: str = "") -> list[dict]:
     """Моменты с баллами и границами: 35% балл программы, 65% нейросети.
 
     Один список оценивает кто-то один: у моделей разная строгость, и баллы вперемешку нельзя сравнивать.
@@ -83,7 +84,7 @@ def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "
         first = only or next(iter(llm.line("otbor")), None)
 
         def one(batch):
-            data = {"streamer": title, "kind": kind, "rules": rules, "candidates": [
+            data = {"streamer": title, "kind": kind, "lang": lang, "rules": rules, **({"taste": taste} if taste else {}), "candidates": [
                 {**candidate(i, moments[i], words, chat), **{k: v for k, v in senses[i].items() if k not in ("sheet", "audio")}} for i in batch]}
             pics = [] if cheap else [(f"Кадры момента m{i}", senses[i]["sheet"]) for i in batch if senses[i].get("sheet")]
             sound = [] if cheap else [(f"Звук момента m{i}", senses[i]["audio"]) for i in batch if senses[i].get("audio")]
@@ -149,15 +150,31 @@ def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "
     return sorted(out, key=lambda m: -m["score"])
 
 
-def titles(words: list[dict], before: str, chat: list[dict], title: str, sheet: bytes | None = None, kind: str = "stream") -> dict:
-    r, who = ask("sut", images=[("Кадры ролика", sheet)] if sheet else [], data={"streamer": title, "kind": kind, "words": " ".join(w["w"] for w in words), "before": before, "chat": [c["text"] for c in chat][:80]})
+def titles(words: list[dict], before: str, chat: list[dict], title: str, sheet: bytes | None = None, kind: str = "stream", lang: str = "ru", taste: str = "") -> dict:
+    r, who = ask("sut", images=[("Кадры ролика", sheet)] if sheet else [], data={"streamer": title, "kind": kind, "lang": lang, **({"taste": taste} if taste else {}), "words": " ".join(w["w"] for w in words), "before": before, "chat": [c["text"] for c in chat][:80]})
     return {"by": llm.PROVIDERS[who]["name"], "variants": [{"text": v["text"][:80], "ok": heard(v["proof"], words), "proof": v["proof"][:200]} for v in r["variants"][:3]],
-            "caption": r["caption"][:600], "hashtags": ["#" + re.sub(r"[^\w]", "", h) for h in r["hashtags"][:5] if re.sub(r"[^\w]", "", h)]}
+            "cover": r["cover"][:40], "caption": r["caption"][:600], "hashtags": ["#" + re.sub(r"[^\w]", "", h) for h in r["hashtags"][:5] if re.sub(r"[^\w]", "", h)]}
 
 
-def find_story(moments, words, chat, duration, title: str) -> dict:
+def translate(to: str, streamer: str, lines: list[str], texts: dict) -> dict:
+    """Перевод ролика. Потерянные фразы переспрашиваем один раз, чтобы в субтитрах не было дыр."""
+    out: dict[int, str] = {}
+    first = None
+    for _ in range(2):
+        left = [i for i in range(len(lines)) if not out.get(i)]
+        if not left and first:
+            break
+        r, _who = ask("perevod", {"to": to, "streamer": streamer, "lines": [{"id": i, "text": lines[i]} for i in left], **texts})
+        first = first or r
+        out |= {x["id"]: re.sub(r"\s+", " ", x["text"]).strip() for x in r["lines"] if x["id"] in left}
+    if any(not out.get(i) for i in range(len(lines))):
+        raise BrainError("Перевод вышел с пропусками. Попробуй ещё раз")
+    return {"lines": [out[i] for i in range(len(lines))], "hook": first["hook"][:120], "outro": first["outro"][:120], "title": first["title"][:100], "description": first["description"][:3000]}
+
+
+def find_story(moments, words, chat, duration, title: str, lang: str = "ru") -> dict:
     """Предложение истории. Всё, что не подтверждается расшифровкой, выключаем."""
-    r, who = ask("istoriya", {"streamer": title, "rules": "", "candidates": [
+    r, who = ask("istoriya", {"streamer": title, "lang": lang, "rules": "", "candidates": [
         {**candidate(i, m, words, chat), "clock": m["start"], "see": m.get("see", "")} for i, m in enumerate(moments[:15])]})
     st = r["story"]
     if not st:

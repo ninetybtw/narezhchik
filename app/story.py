@@ -13,8 +13,9 @@ FPS = 30
 CARD, TEASER_MAX, REPLAY_MAX, REPLAY_SPEED, REPLAY_ZOOM, QUESTION = 1.2, 2.0, 1.5, 0.5, 1.3, 2.0
 MIN_GAP = 60  # с какого разрыва ставить плашку «через …»
 MAX_LEN = 170
+RUBRICS_EN = ["{name} lost *{delta}* in one stream", "{name} won *{delta}* in one stream", "{name} has *{last}* left", "{name} vs cases, *day {day}*"]
 RUBRICS = ["{name} слил *{delta}* за стрим", "{name} поднял *{delta}* за стрим", "У {name} осталось *{last}*", "{name} против кейсов, *день {day}*"]
-DEFAULTS = {"teaser": True, "cards": True, "replay": True, "chat": True, "question": "", "counter": None}
+DEFAULTS = {"teaser": True, "cards": True, "replay": True, "chat": True, "question": "", "counter": None, "lang": "ru"}
 
 
 class StoryError(media.MediaError):
@@ -27,8 +28,11 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     return few if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else many
 
 
-def gap_text(sec: float, back: bool = False) -> str:
+def gap_text(sec: float, back: bool = False, lang: str = "ru") -> str:
     sec = abs(sec)
+    if lang != "ru":  # всему миру, кроме русскоязычных, понятнее английский
+        n, u = (max(1, round(sec)), "second") if sec < 90 else (round(sec / 60), "minute") if sec < 3600 * 0.95 else (round(sec / 3600), "hour")
+        return f"{n} {u}{'' if n == 1 else 's'} {'earlier' if back else 'later'}"
     if sec < 90:
         n, u = max(1, round(sec)), ("секунду", "секунды", "секунд")
     elif sec < 3600 * 0.95:
@@ -54,13 +58,13 @@ def plan(parts: list[dict], peak: dict | None, opt: dict) -> list[dict]:
         end = min(peak["end"], peak["start"] + TEASER_MAX)
         add("teaser", end - peak["start"], start=peak["start"], end=end)
         if opt["cards"]:
-            add("card", CARD, text=parts[0].get("card") or gap_text(parts[-1]["start"] - parts[0]["start"], back=True), frame=parts[0]["start"])
+            add("card", CARD, text=parts[0].get("card") or gap_text(parts[-1]["start"] - parts[0]["start"], True, opt.get("lang", "ru")), frame=parts[0]["start"])
     if not out and parts[0].get("card") and opt["cards"]:
         add("card", CARD, text=parts[0]["card"], frame=parts[0]["start"])
     for i, p in enumerate(parts):
         if i and opt["cards"]:
             shift = p["start"] - parts[i - 1]["end"]
-            text = p.get("card") or (gap_text(shift) if shift >= MIN_GAP else "")
+            text = p.get("card") or (gap_text(shift, False, opt.get("lang", "ru")) if shift >= MIN_GAP else "")
             if text:
                 add("card", CARD, text=text, frame=p["start"])
         add("final" if i == len(parts) - 1 else "part", p["end"] - p["start"], start=p["start"], end=p["end"])
@@ -148,13 +152,15 @@ def words(src_words: list[dict], segs: list[dict]) -> list[dict]:
 
 
 # ---------- надписи ----------
-def money(v: float) -> str:
-    return f"{v:,.0f}".replace(",", " ")
+def money(v: float, lang: str = "ru") -> str:
+    return f"{v:,.0f}".replace(",", " " if lang == "ru" else ",")
 
 
-def short_money(v: float) -> str:
+def short_money(v: float, lang: str = "ru") -> str:
     """1000000 → лям, 2500000 → 2,5 ляма, 640000 → 640к"""
     v = abs(v)
+    if lang != "ru":
+        return f"{v / 1e6:.1f}".removesuffix(".0") + "M" if v >= 950_000 else f"{round(v / 1000)}K" if v >= 1000 else str(round(v))
     if v >= 950_000:
         m = round(v / 1e6, 1)
         if m == 1:
@@ -164,12 +170,12 @@ def short_money(v: float) -> str:
     return f"{round(v / 1000)}к" if v >= 1000 else str(round(v))
 
 
-def rubric(template: str, name: str, counter: dict | None, day: int) -> str:
+def rubric(template: str, name: str, counter: dict | None, day: int, lang: str = "ru") -> str:
     """«{name} слил *{delta}* за стрим». Сумма берётся из счётчика, поэтому всегда с ним совпадает."""
     data = {"name": name, "day": day}
     pts = sorted((counter or {}).get("points") or [], key=lambda p: p["t"])
     if len(pts) >= 2:
-        data |= {"delta": short_money(pts[-1]["v"] - pts[0]["v"]), "last": short_money(pts[-1]["v"])}
+        data |= {"delta": short_money(pts[-1]["v"] - pts[0]["v"], lang), "last": short_money(pts[-1]["v"], lang)}
     need = set(re.findall(r"{(\w+)}", template))
     if need - {"name", "day", "delta", "last"}:
         raise StoryError("В рубрике можно писать {name}, {delta}, {last} и {day}")
@@ -180,7 +186,7 @@ def rubric(template: str, name: str, counter: dict | None, day: int) -> str:
     return re.sub(r"{(\w+)}", lambda m: str(data[m[1]]), template)
 
 
-def counter_events(counter: dict, segs: list[dict]) -> list[dict]:
+def counter_events(counter: dict, segs: list[dict], lang: str = "ru") -> list[dict]:
     """Счётчик бежит к новому числу. В финале-затравке его нет, чтобы не выдать итог."""
     pts = sorted(counter["points"], key=lambda p: p["t"])
     unit, label = counter.get("unit") or "", (counter.get("label") or "").upper()
@@ -200,7 +206,7 @@ def counter_events(counter: dict, segs: list[dict]) -> list[dict]:
 
     def put(a, b, v, color=None):
         if b - a > 0.005:
-            ev.append({"kind": "counter", "s": round(a, 3), "e": round(b, 3), "x": 60, "y": 170, "text": money(v) + unit,
+            ev.append({"kind": "counter", "s": round(a, 3), "e": round(b, 3), "x": 60, "y": 170, "text": money(v, lang) + unit,
                        "label": label, "color": color})
 
     for i, (at, new) in enumerate(marks):
@@ -255,10 +261,10 @@ def chat_events(msgs: list[dict], segs: list[dict], y: int = 1130, rows: int = 3
 
 def events(segs: list[dict], opt: dict, chat: list[dict], extra=()) -> list[dict]:
     ev = [{"kind": "card", "s": g["t0"], "e": g["t1"], "x": 540, "y": 860, "text": wrap(g["text"].upper(), 14)} for g in segs if g["kind"] == "card"]
-    ev += [{"kind": "label", "s": g["t0"], "e": g["t1"], "x": 1020, "y": 180, "text": "ПОВТОР"} for g in segs if g["kind"] == "replay"]
+    ev += [{"kind": "label", "s": g["t0"], "e": g["t1"], "x": 1020, "y": 180, "text": "ПОВТОР" if opt.get("lang", "ru") == "ru" else "REPLAY"} for g in segs if g["kind"] == "replay"]
     c = opt.get("counter")
     if c and len(c.get("points") or []) >= 2:
-        ev += counter_events(c, segs)
+        ev += counter_events(c, segs, opt.get("lang", "ru"))
     if opt["chat"]:
         ev += chat_events(clean_chat(chat, extra), segs)
     if q := (opt.get("question") or "").strip():

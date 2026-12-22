@@ -53,6 +53,22 @@ def streamer_of(s: dict | None) -> dict:
     return db.get("streamers", s["streamer"]) or {} if s and s.get("streamer") else {}
 
 
+def lang_of(s: dict | None) -> str:
+    """Язык записи: что услышали, иначе что выбрали у видео, у стримера или в настройках."""
+    if s and s.get("parent"):
+        s = db.get("sources", s["parent"]) or s
+    s = s or {}
+    return s.get("heard") or s.get("lang") or streamer_of(s).get("lang") or db.setting("language", "ru") or "ru"
+
+
+def lang_choice(s: dict) -> str | None:
+    """Что сказать распознаванию. None — пусть определит само."""
+    for x in (s.get("lang"), streamer_of(s).get("lang"), db.setting("language", "ru")):
+        if x is not None:
+            return x or None
+    return None
+
+
 def sounds_of(id: str) -> np.ndarray:
     p = src_dir(id) / "sounds.npy"
     return np.load(p) if p.exists() else np.zeros((0, 2), np.float32)
@@ -429,8 +445,9 @@ def transcribe_job(job: dict, ctx: jobs.Ctx) -> None:
         raise media.MediaError("В видео нет звука")
     db.update("sources", id, transcript="running", transcript_error=None)
     ctx.progress(0, "Загружаю модель речи (первый раз — из интернета)")
-    words = transcribe.words(src_file(s), s["duration"], db.setting("whisper_model", "small"), db.setting("language", "ru"),
-                             lambda p: ctx.progress(p, "Распознаю речь"), ctx.cancelled, " ".join(streamer_of(s).get("words") or []))
+    words = transcribe.words(src_file(s), s["duration"], db.setting("whisper_model", "small"), lang_choice(s),
+                             lambda p: ctx.progress(p, "Распознаю речь"), ctx.cancelled, " ".join(streamer_of(s).get("words") or []),
+                             lambda x: db.update("sources", id, heard=x))
     if not db.get("sources", id):
         return
     (src_dir(id) / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
@@ -494,8 +511,8 @@ def live_job(job: dict, ctx: jobs.Ctx) -> None:
     jobs.add("analyze", s["id"], s["title"], transcribe=job["params"].get("transcribe"))
 
 
-def start_live(url: str, title: str, streamer: str | None = None, text: bool = True) -> dict:
-    s = db.insert("sources", {"title": title, "url": url, "status": "live", "live": True, "streamer": streamer, "want_text": text})
+def start_live(url: str, title: str, streamer: str | None = None, text: bool = True, more: dict | None = None) -> dict:
+    s = db.insert("sources", {"title": title, "url": url, "status": "live", "live": True, "streamer": streamer, "want_text": text, **(more or {})})
     src_dir(s["id"]).mkdir(parents=True)
     jobs.add("live", s["id"], f"Эфир: {title}", transcribe=text)
     return s
@@ -677,8 +694,40 @@ def judge_job(job: dict, ctx: jobs.Ctx) -> None:
     who = streamer_of(s)
     rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
     out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
-                      lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream")
+                      lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream", lang_of(s))
     db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
+
+
+# ---------- тексты роликов ----------
+def ideas(c: dict) -> dict:
+    """Три надписи, текст обложки, подпись к посту и хештеги."""
+    s = db.get("sources", c["source_id"])
+    words = [w for w in words_of(s["id"]) if not w.get("x")]
+    inside = [w for w in words if w["e"] > c["start"] and w["s"] < c["end"]]
+    if not inside:
+        raise media.MediaError("Сначала распознай речь: историю ищем по словам")
+    before = " ".join(w["w"] for w in words if c["start"] - 60 <= w["s"] < c["start"])
+    msgs = [m for m in lagged_chat(s) if c["start"] <= m["t"] <= c["end"] + 5]
+    who, sheet = streamer_of(s), None
+    if db.setting("ai_eyes", True) and src_file(s).exists():
+        sheet = senses.frames(src_file(s), {**c, "peak": c["start"] + loud_peak(c)}, who.get("face"), s["duration"])
+    return brain.titles(inside, before, msgs, who.get("name") or s["title"], sheet, s.get("kind") or "stream", c.get("lang") or lang_of(s))
+
+
+def translate_clip(id: str, to: str) -> dict:
+    """Копия ролика на другом языке: субтитры, надпись, концовка, название и описание."""
+    c = db.get("clips", id)
+    s = db.get("sources", c["source_id"])
+    st = render.merge(render.DEFAULTS, c["settings"])
+    lines = captions.phrases([x for x in clip_chunks(c) if x["text"] and x["e"] > c["start"] and x["s"] < c["end"]])
+    r = brain.translate(transcribe.LANGS[to], streamer_of(s).get("name") or s["title"], [x["text"] for x in lines],
+                        {"hook": st["hook"]["text"], "outro": st["outro"]["text"], "title": c["title"], "description": c.get("description") or ""})
+    st["captions"]["chunks"] = [x for p, t in zip(lines, r["lines"]) for x in captions.spread(p, t)]
+    st["captions"]["on"] = bool(lines)
+    st["hook"]["text"], st["outro"]["text"] = r["hook"], r["outro"]
+    return db.insert("clips", {"source_id": c["source_id"], "title": r["title"] or f"{c['title']}, {to.upper()}", "start": c["start"], "end": c["end"],
+                               "settings": st, "status": "draft", "description": r["description"], "lang": to, "from": id,
+                               **{k: c[k] for k in ("moment", "auto") if c.get(k)}})
 
 
 # ---------- фоны под вебку ----------

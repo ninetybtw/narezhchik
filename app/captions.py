@@ -20,6 +20,30 @@ def group(words: list[dict], max_words: int = 3, max_chars: int = 18) -> list[di
     return [{"s": c[0]["s"], "e": c[-1]["e"], "text": " ".join(x["w"] for x in c), "words": c} for c in out]
 
 
+def phrases(chunks: list[dict], limit: int = 70) -> list[dict]:
+    """Короткие строки → фразы целиком: по обрывкам из трёх слов перевести нельзя."""
+    out: list[dict] = []
+    for w in (w for c in chunks for w in c.get("words") or []):
+        cur = out[-1] if out else None
+        if not cur or cur["text"].endswith((".", "!", "?", "…")) or w["s"] - cur["e"] > 0.7 or len(cur["text"]) + len(w["w"]) >= limit:
+            out.append({"s": w["s"], "e": w["e"], "text": w["w"]})
+        else:
+            cur["text"], cur["e"] = f"{cur['text']} {w['w']}", w["e"]
+    return out
+
+
+def spread(phrase: dict, text: str) -> list[dict]:
+    """Переведённая фраза → строки субтитров: время делим по длине слов."""
+    parts = text.split()
+    size = sum(len(p) + 1 for p in parts)
+    t, out = phrase["s"], []
+    for p in parts:
+        d = (phrase["e"] - phrase["s"]) * (len(p) + 1) / size
+        out.append({"s": round(t, 3), "e": round(t + d, 3), "w": p})
+        t += d
+    return group(out)
+
+
 def retext(chunk: dict, text: str) -> dict:
     """Пользователь поправил текст: сохраняем тайминги слов, если их число то же, иначе делим поровну."""
     parts = text.split()

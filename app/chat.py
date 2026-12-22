@@ -9,9 +9,9 @@ AROUND = 300  # сравниваем с пятью минутами вокруг
 MAX_LAG, DEFAULT_LAG = 30, 12  # чат пишет позже, чем случилось
 
 REACTION = re.compile(
-    r"(а?х[аех]{2,}|[ао]?ржу|лол|кек|бля|пизд|хуя|жесть|мда+|чего+|lol|lmao|kekw?|omegalul|lul|pog|wtf|wow|"
-    r"\)\)\)+|\?\?\?+|!!!+)", re.I)
-CLIP = re.compile(r"(^|\s)(!?clip|!?клип|клипните|в нарезку|нарезчик)", re.I)
+    r"(а?х[аех]{2,}|[ао]?ржу|лол|кек|бля|пизд|хуя|жесть|мда+|чего+|lol|lmf?ao|rofl|kekw?|omegalul|lul|pog|wtf|wow|omg|"
+    r"\bha(?:ha)+|holy|insane|no way|clutch|bruh|sheesh|icant|let'?s? ?go+|^\s*[wl]+\s*$|\)\)\)+|\?\?\?+|!!!+)", re.I)
+CLIP = re.compile(r"(^|\s)(!?clip|clip (?:it|that)|!?клип|клипните|в нарезку|нарезчик)", re.I)
 BOTS = {"nightbot", "streamelements", "streamlabs", "moobot", "fossabot"}
 LINE = re.compile(r"^\[?(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.\d+)?(?: UTC)?\]?\s+([^:\s]{1,40}):\s?(.*)$")
 

@@ -15,7 +15,8 @@ import numpy as np
 from . import config, media
 
 W, H, FPS, SUB = 1080, 1056, 30, 6
-MODES = {"koltsa": "Кольца", "mozaika": "Мозаика", "struny": "Струны", "mayatniki": "Маятники", "dugi": "Дуги", "plinko": "Плинко"}
+MODES = {"koltsa": "Кольца", "mozaika": "Мозаика", "struny": "Струны", "mayatniki": "Маятники", "dugi": "Дуги", "plinko": "Плинко",
+         "begun": "Игра: бегун", "zmeyka": "Игра: змейка", "bloki": "Игра: блоки", "pryzhki": "Игра: прыжки", "bashnya": "Игра: башня"}
 # Оттенок от центра к краю (0..1). Диапазон больше 1 - радуга по кругу.
 PALETTES = {"ogon": (0.13, 0.0), "led": (0.50, 0.66), "kislota": (0.18, 0.42), "neon": (0.78, 0.95),
             "raduga": (0.0, 0.85), "zakat": (0.95, 1.12), "more": (0.38, 0.58)}
@@ -389,6 +390,9 @@ class Plinko(Scene):
 
 
 SCENES = {"koltsa": Koltsa, "mozaika": Mozaika, "struny": Struny, "mayatniki": Mayatniki, "dugi": Dugi, "plinko": Plinko}
+from . import games  # noqa: E402 — играм нужен Scene отсюда
+
+SCENES |= games.SCENES
 
 
 def frames(mode, seed, dur, palette=None):

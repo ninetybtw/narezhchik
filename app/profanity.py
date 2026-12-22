@@ -9,7 +9,9 @@ ROOTS = re.compile(
     r"|(?:за|вы|на|до|по|у|от|про|съ|разъ?|подъ?|объ?|взъ?|въ|при)?[её]б(?:а|у|л|н|ё|е|и|ы)[а-яё]*"
     r"|муд(?:ак|ил|озвон)[а-яё]*"
     r"|д[оа]лбо[её]б[а-яё]*"
-    r")|\b(?:mother)?fuck\w*|\bshit\w*|\bbitch\w*", re.I)
+    r")|\b(?:mother|cluster)?f(?:uc|u|\*+c?)k(?:\b|(?:ed|er|ers|in|ing|s|face|tard|boy|up|off)\b)|\b(?:bull|horse|dip|ape|bat)?sh(?:i|\*+)t(?:\b|(?:s|ty|ter|ting|head|show|hole|less)\b)"
+    r"|\b(?:son)?b(?:i|\*+)tch(?:\b|(?:es|y|in|ing)\b)|\b(?:ass|arse)holes?\b|\bcunts?\b|\bpuss(?:y|ies)\b|\bcocksuck\w*|\bdick(?:head|s)?\b|\bnigg\w+|\bfag(?:got)?s?\b"
+    r"|\bretard(?:ed|s)?\b|\bwhores?\b|\bsluts?\b|\bwank\w*|\btwats?\b|\bf\*{2,}\w*|\bs\*{2,}\w*", re.I)
 SAFE = re.compile(r"(?:^|[^а-яё])(?:подстрахуй|страхуй|застрахуй|психуй|бляшк|бляха|ебилд|[её]бург)[а-яё]*", re.I)
 
 
