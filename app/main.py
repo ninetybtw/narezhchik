@@ -14,7 +14,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import banners, brain, captions, chat, config, db, desk, faces, film, fon, jobs, live, llm, media, music, notify, overlays, profanity, render, rules, senses, story, tasks, transcribe
+from . import banners, brain, brand, captions, chat, config, db, desk, faces, film, fon, jobs, live, llm, media, music, notify, overlays, profanity, render, rules, senses, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
@@ -396,6 +396,7 @@ def make_clips(id: str, body: dict = Body()):
             st["fon"]["start"] = round(random.uniform(0, max(0, back["duration"] - (b - a))), 1)
         if body.get("vary"):
             st = desk.vary(st, [c["settings"] for c in out[-3:]])
+        st = render.merge(st, brand.default())
         known = next((k for k in s.get("moments") or [] if abs(k["start"] - float(m.get("was") or m["start"])) < 0.01), None)
         if known:
             desk.decide(id, known, True)
@@ -644,7 +645,12 @@ async def upload_banner(req: Request, name: str):
 @app.patch("/api/banners/{id}")
 def rename_banner(id: str, body: dict = Body()):
     need("banners", id)
-    return db.update("banners", id, name=str(body["name"])[:120])
+    ch = {"name": str(body["name"])[:120]} if "name" in body else {}
+    if isinstance(body.get("look"), dict):  # как этот баннер ставили в прошлый раз
+        ch["look"] = {k: v for k, v in body["look"].items() if k in render.DEFAULTS["banner"] and k != "id"}
+    elif "look" in body:
+        ch["look"] = None
+    return db.update("banners", id, **ch)
 
 
 @app.delete("/api/banners/{id}")
@@ -671,14 +677,16 @@ def fon_list():
 
 @app.post("/api/fons")
 def draw_fon(body: dict = Body()):
+    """Рисует залипалку. mode «all» — по одной каждого вида."""
     mode = body.get("mode")
-    if mode not in fon.MODES:
-        raise HTTPException(400, "Выбери вид фона")
+    if mode != "all" and mode not in fon.MODES:
+        raise HTTPException(400, "Выбери вид залипалки")
     palette = body.get("palette") if body.get("palette") in fon.PALETTES else None
-    seed = random.randrange(1, 10**6)
-    f = db.insert("fons", {"name": f"{fon.MODES[mode]} {seed % 1000}", "kind": "gen", "mode": mode, "seed": seed, "palette": palette,
-                           "duration": max(20, min(180, int(body.get("duration") or 60))), "status": "queued"})
-    jobs.add("fon", f["id"], f"Фон «{f['name']}»")
+    for m in fon.MODES if mode == "all" else [mode]:
+        seed = random.randrange(1, 10**6)
+        f = db.insert("fons", {"name": f"{fon.MODES[m]} {seed % 1000}", "kind": "gen", "mode": m, "seed": seed, "palette": palette,
+                               "duration": max(20, min(180, int(body.get("duration") or 60))), "status": "queued"})
+        jobs.add("fon", f["id"], f"Залипалка «{f['name']}»")
     return f
 
 
@@ -690,12 +698,12 @@ async def upload_fon(req: Request, name: str):
     try:
         info = media.probe(config.FONS / raw)
         if info["duration"] < 3:
-            raise media.MediaError("Фон короче трёх секунд")
+            raise media.MediaError("Видео короче трёх секунд")
     except BaseException:
         (config.FONS / raw).unlink(missing_ok=True)
         raise
     f = db.insert("fons", {"name": title, "kind": "own", "raw": raw, "duration": info["duration"], "status": "queued"})
-    jobs.add("fon", f["id"], f"Фон «{title}»")
+    jobs.add("fon", f["id"], f"Залипалка «{title}»")
     return f
 
 
@@ -703,7 +711,7 @@ async def upload_fon(req: Request, name: str):
 def delete_fon(id: str):
     f = need("fons", id)
     if any(c["settings"].get("fon", {}).get("id") == id and c["status"] in ("queued", "rendering") for c in db.all("clips")):
-        raise HTTPException(409, "Фон сейчас в сборке. Дождись конца")
+        raise HTTPException(409, "Залипалка сейчас в сборке. Дождись конца")
     jobs.cancel_ref(id)
     db.delete("fons", id)
     for n in (f.get("file"), f.get("raw"), f"{id}.jpg"):
@@ -777,6 +785,100 @@ def delete_music(id: str):
 @app.get("/media/music/{id}")
 def music_media(id: str):
     return FileResponse(config.MUSIC / need("music", id)["file"])
+
+
+# ---------- фирменный стиль ----------
+@app.get("/api/logos")
+def logo_list():
+    return db.all("logos")[::-1]
+
+
+@app.put("/api/logos/upload")
+async def upload_logo(req: Request, name: str):
+    title, ext = split_name(name, {".png", ".jpg", ".jpeg", ".webp"})
+    raw = config.LOGOS / f"{secrets.token_hex(6)}.raw{ext}"
+    await save_body(req, raw)
+    try:
+        return brand.add_logo(raw, title)
+    finally:
+        raw.unlink(missing_ok=True)
+
+
+@app.delete("/api/logos/{id}")
+def delete_logo(id: str):
+    x = need("logos", id)
+    if any(b["settings"].get("logo", {}).get("id") == id for b in db.all("brands")):
+        raise HTTPException(409, "Логотип стоит в фирменном стиле. Сначала удали стиль")
+    db.delete("logos", id)
+    (config.LOGOS / x["file"]).unlink(missing_ok=True)
+
+
+@app.get("/media/logo/{id}")
+def logo_media(id: str):
+    return FileResponse(config.LOGOS / need("logos", id)["file"])
+
+
+@app.get("/api/fonts")
+def font_list():
+    return [f for f in db.all("fonts") if f.get("file")]
+
+
+@app.put("/api/fonts/upload")
+async def upload_font(req: Request, name: str):
+    title, _ = split_name(name, {".ttf", ".otf"})
+    data = b""
+    async for part in req.stream():
+        data += part
+        if len(data) > 20_000_000:
+            raise HTTPException(400, "Шрифт тяжелее 20 МБ")
+    return brand.add_font(data, title)
+
+
+@app.delete("/api/fonts/{id}")
+def delete_font(id: str):
+    f = need("fonts", id)
+    db.delete("fonts", id)
+    (config.OWN_FONTS / f["file"]).unlink(missing_ok=True)
+
+
+@app.get("/media/font/{id}")
+def font_media(id: str):
+    return FileResponse(config.OWN_FONTS / need("fonts", id)["file"])
+
+
+@app.get("/api/brands")
+def brand_list():
+    now = db.setting("brand")
+    return [{**b, "default": b["id"] == now} for b in db.all("brands")]
+
+
+@app.post("/api/brands")
+def save_brand(body: dict = Body()):
+    """Сохраняет стиль. С тем же названием — обновляет. Новые ролики сразу начинаются с него."""
+    name = str(body.get("name") or "").strip()[:60]
+    if not name:
+        raise HTTPException(400, "Дай стилю название")
+    st = brand.pick(render.merge(render.DEFAULTS, body.get("settings")))
+    old = next((b for b in db.all("brands") if b["name"] == name), None)
+    b = db.update("brands", old["id"], settings=st) if old else db.insert("brands", {"name": name, "settings": st})
+    db.set_setting("brand", b["id"])
+    return {**b, "default": True}
+
+
+@app.patch("/api/brands/{id}")
+def use_brand(id: str, body: dict = Body()):
+    need("brands", id)
+    if body.get("default"):
+        db.set_setting("brand", id)
+    elif db.setting("brand") == id:
+        db.set_setting("brand", "")
+    return brand_list()
+
+
+@app.delete("/api/brands/{id}")
+def delete_brand(id: str):
+    need("brands", id)
+    db.delete("brands", id)
 
 
 # ---------- нейросети ----------
@@ -954,7 +1056,8 @@ def meta():
             "judge_rules": db.setting("judge_rules", ""), "threshold": db.setting("threshold", 60), "reasons": desk.REASONS,
             "rubrics": db.setting("rubrics", story.RUBRICS), "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
             "punch": render.PUNCH, "twitch_tool": bool(tasks.twitch_tool()),
-            "ai": llm.state(), "punch_beat": render.BEAT,
+            "ai": llm.state(), "punch_beat": render.BEAT, "grades": {k: {"name": n, "m": m} for k, (n, m) in brand.GRADES.items()},
+            "fonts": font_list(), "quality": db.setting("quality", "normal"), "source_res": db.setting("source_res", 1080),
             "models": transcribe.MODELS, "safe": rules.SAFE, "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
             "keys": {k: bool(db.setting(k)) for k in SECRET_KEYS}, "redirects": {p: redirect_uri(p) for p in ("yt", "tt")}}
 
@@ -991,6 +1094,10 @@ def save_settings(body: dict = Body()):
     for k in ("bad_words", "judge_rules"):
         if k in body:
             db.set_setting(k, str(body[k] or "")[:3000])
+    if body.get("quality") in ("normal", "best"):
+        db.set_setting("quality", body["quality"])
+    if str(body.get("source_res")) in ("1080", "1440", "2160"):
+        db.set_setting("source_res", int(body["source_res"]))
     if body.get("language") in ("ru", "en", ""):
         db.set_setting("language", body["language"])
     return meta()

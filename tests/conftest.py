@@ -10,7 +10,7 @@ from app import config, db, media, sounds
 def data(tmp_path, monkeypatch):
     """Каждый тест — в своей папке данных. Кавычка и двоеточие в пути проверяют экранирование."""
     d = tmp_path / "da'ta: x"
-    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("FONS", "fons"), ("SFX", "sfx"), ("MUSIC", "music"), ("MODELS", "models")):
+    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("FONS", "fons"), ("SFX", "sfx"), ("MUSIC", "music"), ("LOGOS", "logos"), ("OWN_FONTS", "fonts"), ("MODELS", "models")):
         monkeypatch.setattr(config, name, d / sub if sub else d)
     db.connect()
     monkeypatch.setattr(sounds, "listen", lambda *_: np.zeros((0, 2), np.float32))  # модель из сети в тестах не нужна

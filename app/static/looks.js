@@ -3,9 +3,12 @@ const GOLD = '#ffd700';
 const text = (y, size = 104) => ({ style: 'bold', font: 'montserrat', size, color: '#ffffff', accent: GOLD, y });
 const seam = 950 / 1920;
 export const LOOKS = [
-  { name: 'Вебка + фон', hint: 'Разговорные стримы: стример сверху, снизу залипалка, надпись на стыке', needs: 'fon', set: {
-    layout: 'fon', punch: { on: true }, split: { ratio: seam, pos: 'top' }, fon: { room: 200 }, hook: { ...text((950 + 100) / 1920, 96), dur: 0 },
+  { name: 'Вебка + залипалка', hint: 'Разговорные стримы: стример сверху, снизу залипалка, надпись на стыке', needs: 'fon', set: {
+    layout: 'fon', punch: { on: true }, split: { ratio: seam, pos: 'top' }, fon: { room: 200, top: 'cam' }, hook: { ...text((950 + 100) / 1920, 96), dur: 0 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 112, color: '#ffffff', accent: GOLD, upper: true, y: (950 - 85) / 1920 } } },
+  { name: 'Видео + залипалка', hint: 'Подкасты, фильмы, ролики: весь кадр сверху, снизу залипалка', needs: 'fon', set: {
+    layout: 'fon', punch: { on: false }, split: { ratio: 0.44, pos: 'top' }, fon: { room: 180, top: 'full' }, hook: { ...text(0.487, 90), dur: 0 },
+    captions: { on: true, style: 'karaoke', font: 'montserrat', size: 104, color: '#ffffff', accent: GOLD, upper: true, y: 0.39 } } },
   { name: 'Вебка + игра', hint: 'Игровые стримы: обведи вебку, остальное займёт игра', set: {
     layout: 'split', punch: { on: true }, split: { ratio: 0.4, pos: 'top' }, hook: { ...text(0.45, 96), dur: 0 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 112, color: '#ffffff', accent: GOLD, upper: true, y: 0.72 } } },

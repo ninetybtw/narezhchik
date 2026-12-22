@@ -1,14 +1,7 @@
 """Субтитры: разбивка слов на короткие строки и файл ASS для ffmpeg."""
 import re
 
-from . import overlays
-
-FONTS = {  # id: (семейство внутри файла шрифта, файл)
-    "montserrat": ("Montserrat ExtraBold", "Montserrat-ExtraBold.ttf"),
-    "rubik": ("Rubik", "Rubik-Bold.ttf"),
-    "unbounded": ("Unbounded ExtraBold", "Unbounded-ExtraBold.ttf"),
-}
-
+from . import brand, overlays
 
 def group(words: list[dict], max_words: int = 3, max_chars: int = 18) -> list[dict]:
     """Слова → фразы по 1–3 слова: так их успевают прочитать на телефоне."""
@@ -101,9 +94,19 @@ def _safe(text: str) -> str:
     return text.replace("\\", "⧵").replace("{", "(").replace("}", ")").replace("\n", "\\N").replace("\r", "")
 
 
-def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float, pause=None, events: list[dict] = ()) -> str:
+def _enter(anim: str | None, x: float, y: float, first: bool = True) -> str:
+    """Место надписи и её появление. Кривые те же, что в stage.js."""
+    if first and anim == "pop":
+        return f"\\pos({x:g},{y:g})\\fscx70\\fscy70\\t(0,90,\\fscx108\\fscy108)\\t(90,160,\\fscx100\\fscy100)"
+    if first and anim == "rise":
+        return f"\\move({x:g},{y + 50:g},{x:g},{y:g},0,140)\\fad(80,0)"
+    return f"\\pos({x:g},{y:g})"
+
+
+def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float, pause=None, events: list[dict] = (), tag: dict | None = None,
+        outro: dict | None = None) -> str:
     def style(name: str, s: dict) -> str:
-        family = FONTS.get(s.get("font"), FONTS["montserrat"])[0]
+        family = brand.family(s.get("font"))
         size = int(s.get("size", 112))
         boxed = s.get("style") == "box"
         # BorderStyle 3 — плашка: её цвет берётся из OutlineColour
@@ -116,33 +119,40 @@ def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float, paus
            "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
-           "MarginR, MarginV, Encoding", style("Cap", cap), style("Hook", hook), *overlays.ass_styles(), "", "[Events]",
+           "MarginR, MarginV, Encoding", style("Cap", cap), style("Hook", hook), style("Tag", {**(tag or {}), "style": "bold"}), style("Outro", {**(outro or {}), "style": "box"}), *overlays.ass_styles(), "", "[Events]",
            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
 
-    def add(layer, s, e, name, y, text):
+    def add(layer, s, e, name, y, text, anim=None, first=True, x=0.5):
         if e - s > 0.01:
-            out.append(f"Dialogue: {layer},{_time(s)},{_time(e)},{name},,0,0,0,,{{\\pos(540,{round(y * 1920)})}}{text}")
+            out.append(f"Dialogue: {layer},{_time(s)},{_time(e)},{name},,0,0,0,,{{{_enter(anim, round(x * 1080), round(y * 1920), first)}}}{text}")
 
     if cap.get("on"):
         y = float(cap.get("y", 0.72))
         upper = cap.get("upper")
-        accent = _color(cap.get("accent", "#FFE14D"))
+        accent, plain, anim = _color(cap.get("accent", "#FFE14D")), _color(cap.get("color", "#FFFFFF")), cap.get("anim")
         for c in caption_chunks:
             words = [_safe(w["w"].upper() if upper else w["w"]) for w in c["words"]]
-            if cap.get("style") != "karaoke":
-                add(1, c["s"], c["e"], "Cap", y, " ".join(words))
+            if cap.get("style") not in ("karaoke", "word"):
+                add(1, c["s"], c["e"], "Cap", y, " ".join(words), anim)
                 continue
             for i, w in enumerate(c["words"]):  # подсвечиваем слово, которое звучит сейчас
                 s = c["s"] if i == 0 else max(c["s"], w["s"])
                 e = c["words"][i + 1]["s"] if i + 1 < len(words) else c["e"]
-                line = " ".join(f"{{\\1c{accent}&}}{x}{{\\r}}" if j == i else x for j, x in enumerate(words))
-                add(1, s, e, "Cap", y, line)
+                if cap["style"] == "word":  # одно слово крупно
+                    add(1, s, e, "Cap", y, words[i], anim)
+                    continue
+                line = " ".join(f"{{\\1c{accent}&}}{x}{{\\1c{plain}&}}" if j == i else x for j, x in enumerate(words))
+                add(1, s, e, "Cap", y, line, anim, i == 0)
     if (hook.get("text") or "").strip():
         end = min(duration, float(hook.get("dur") or 0) or duration)
         main, accent = _color(hook.get("color", "#FFFFFF")), _color(hook.get("accent", "#FFE14D"))
         # цвет переключаем только на границах *главного слова*, иначе плашка рвётся на куски
         text = "".join(f"{{\\1c{accent}&}}{_safe(t)}{{\\1c{main}&}}" if hit else _safe(t) for t, hit in accents(hook["text"].strip()))
-        for s, e in split_pause(0, end, pause):
-            add(2, s, e, "Hook", float(hook.get("y", 0.14)), text)
+        for i, (s, e) in enumerate(split_pause(0, end, pause)):
+            add(2, s, e, "Hook", float(hook.get("y", 0.14)), text, hook.get("anim"), i == 0)
+    if tag and (tag.get("text") or "").strip():  # подпись канала держится весь ролик
+        add(0, 0, duration, "Tag", float(tag["y"]), f"{{\\alpha&H{round((1 - float(tag['opacity'])) * 255):02X}&}}" + _safe(tag["text"].strip()), x=float(tag["x"]))
+    if outro and (outro.get("text") or "").strip():
+        add(2, max(0, duration - float(outro["dur"])), duration, "Outro", float(outro["y"]), _safe(outro["text"].strip()), "pop")
     out += overlays.ass_events(events, _time, _safe)
     return "\n".join(out) + "\n"

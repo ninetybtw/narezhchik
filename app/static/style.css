@@ -163,3 +163,4 @@ details>summary{margin-bottom:8px}
 .net .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px 18px;align-items:end}
 .src-head .who+.who{margin-left:0}
 .tabs button{padding:8px 5px;font-size:13.5px}.item small.full{-webkit-line-clamp:unset}
+.tabs{flex-wrap:wrap;overflow:visible}.panel h3{margin:14px 0 0}.panel .tpl .check{font-size:13px}

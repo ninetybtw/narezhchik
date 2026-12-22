@@ -2,6 +2,7 @@
 import { $, act, api, fill, h, parseTime, plural, time, toast, upload } from './lib.js';
 import { clientsPage } from './clients.js';
 import { streamersPage } from './streamers.js';
+import { ownFonts } from './stage.js';
 import { editor, thumb } from './editor.js';
 
 const main = $('#main');
@@ -82,9 +83,22 @@ async function materialsPage(root) {
   const top = h('section', {}), low = h('section', { class: 'fons' });
   root.append(top, low);
   await bannersPart(top);
+  const own = h('section', { class: 'fons' }); root.append(own); await fontsPart(own);
   const mus = h('section', { class: 'fons' }); root.append(mus); await musicPart(mus);
   const snd = h('section', { class: 'fons' }); root.append(snd); await soundsPart(snd);
   return { refresh: await fonsPart(low) };
+}
+
+async function fontsPart(root) {
+  const list = h('div', { class: 'items sfx' });
+  const file = h('input', { type: 'file', accept: '.ttf,.otf', multiple: true, class: 'sr', onchange: act(async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await api('PUT', `/api/fonts/upload?name=${encodeURIComponent(f.name)}`, f); await draw(); }) });
+  root.append(h('h2', {}, 'Свои шрифты'), h('p', { class: 'mute' }, 'Файл .ttf или .otf с русскими буквами. Появится рядом со встроенными во вкладках «Субтитры», «Текст» и «Бренд». Логотип загружается прямо в ролике, во вкладке «Бренд».'), h('div', { class: 'row' }, h('label', { class: 'btn' }, 'Загрузить шрифт', file)), list);
+  async function draw() {
+    const fs = await api('GET', '/api/fonts');
+    await ownFonts(fs);
+    fill(list, fs.map(f => h('div', { class: 'item' }, h('span', {}, h('b', {}, f.name), h('span', { style: `font:26px own${f.id};display:block` }, 'Он не ожидал такого')), h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить шрифт «${f.name}»? Ролики с ним перейдут на встроенный.`)) { await api('DELETE', `/api/fonts/${f.id}`); await draw(); } }) }, 'Удалить'))));
+  }
+  await draw();
 }
 
 async function musicPart(root) {
@@ -109,16 +123,16 @@ async function soundsPart(root) {
 
 async function fonsPart(root) {
   const grid = h('div', { class: 'grid fon-grid' }), names = { ogon: 'огонь', led: 'лёд', kislota: 'кислота', neon: 'неон', raduga: 'радуга', zakat: 'закат', more: 'море' };
-  const mode = h('select', { 'aria-label': 'Вид' }, Object.entries(meta.fon_modes).map(([k, t]) => h('option', { value: k }, t)));
+  const mode = h('select', { 'aria-label': 'Вид' }, [['all', 'Все виды сразу'], ...Object.entries(meta.fon_modes)].map(([k, t]) => h('option', { value: k }, t)));
   const pal = h('select', { 'aria-label': 'Цвета' }, h('option', { value: '' }, 'Любые цвета'), meta.fon_palettes.map(k => h('option', { value: k }, names[k] || k)));
   const file = h('input', { type: 'file', accept: 'video/*,.mkv', multiple: true, class: 'sr', onchange: act(async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await upload(`/api/fons/upload?name=${encodeURIComponent(f.name)}`, f); jobsNow(); await draw(); }) });
-  root.append(h('h2', {}, 'Фоны под вебку'), h('p', { class: 'mute' }, 'Второе видео снизу, когда в кадре нет игры. Программа рисует такие сама, минута фона рисуется около минуты. Можно загрузить и свой геймплей.'),
-    h('div', { class: 'row' }, mode, pal, h('button', { class: 'main', onclick: act(async () => { await api('POST', '/api/fons', { mode: mode.value, palette: pal.value, duration: 60 }); jobsNow(); await draw(); }) }, 'Нарисовать фон'), h('label', { class: 'btn' }, 'Загрузить своё видео', file)), grid);
+  root.append(h('h2', {}, 'Залипалки'), h('p', { class: 'mute' }, 'Второе видео под вебкой или под целым кадром, чтобы зритель не листал дальше. Программа рисует их сама, прав ни у кого спрашивать не надо. Можно загрузить и своё: геймплей, слайм, паркур.'),
+    h('div', { class: 'row' }, mode, pal, h('button', { class: 'main', onclick: act(async () => { await api('POST', '/api/fons', { mode: mode.value, palette: pal.value, duration: 60 }); jobsNow(); await draw(); }) }, 'Нарисовать'), h('label', { class: 'btn' }, 'Загрузить своё видео', file)), grid);
   async function draw() {
     const list = await api('GET', '/api/fons');
     fill(grid, list.length ? list.map(f => h('article', { class: 'card' }, h('div', { class: 'pic square' }, f.status === 'ready' ? h('video', { src: `/media/fon/${f.id}`, poster: `/media/fon/${f.id}?poster=true`, muted: true, loop: true, playsInline: true, preload: 'none', onmouseenter: e => e.target.play().catch(() => {}), onmouseleave: e => e.target.pause() }) : h('span', {}, f.status === 'error' ? 'Не получилось' : 'Готовится')),
       h('div', { class: 'cap' }, h('b', { class: 'name' }, f.name), h('span', { class: 'mute' }, time(f.duration)), f.error && h('span', { class: 'err' }, f.error),
-        h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить фон «${f.name}»?`)) { await api('DELETE', `/api/fons/${f.id}`); await draw(); } }) }, 'Удалить')))) : h('p', { class: 'mute wide' }, 'Фонов пока нет.'));
+        h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить залипалку «${f.name}»?`)) { await api('DELETE', `/api/fons/${f.id}`); await draw(); } }) }, 'Удалить')))) : h('p', { class: 'mute wide' }, 'Залипалок пока нет.'));
   }
   await draw();
   return draw;
@@ -298,6 +312,10 @@ async function settingsPage(root) {
         h('label', { class: 'field' }, h('span', {}, 'Стирать записи старше, дней. Ролики остаются'), h('input', { type: 'number', min: 0, max: 365, value: meta.keep_days || '', placeholder: 'не стирать', onchange: save('keep_days', 'Сохранено') })),
         h('button', { onclick: act(async () => { const d = prompt('Стереть записи старше скольких дней? Готовые ролики останутся.', '7'); if (!d) return; const x = await api('POST', '/api/storage/clean', { days: +d }); toast(x.count ? `Стёрто: ${plural(x.count, 'запись', 'записи', 'записей')}` : 'Таких записей нет'); await draw(); }) }, 'Освободить место')),
       h('section', { class: 'net' }, h('h2', {}, 'Проверка системы'), h('p', {}, 'Покажет, всё ли работает на этом компьютере.'), h('button', { onclick: act(async () => { fill(sys, h('ul', { class: 'doc' }, (await api('GET', '/api/doctor')).map(x => h('li', { class: x.ok ? 'fine' : x.ok === false ? 'no' : 'look' }, h('b', {}, x.name), h('small', {}, x.text))))); }) }, 'Проверить'), sys),
+      h('section', { class: 'net' }, h('h2', {}, 'Качество'),
+        h('label', { class: 'field' }, h('span', {}, 'В каком качестве скачивать видео'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { source_res: e.target.value }); toast('Сохранено, действует на новые загрузки'); }) }, [[1080, '1080p: быстро'], [1440, '1440p: заметно чётче'], [2160, '4K: чётче всего, файлы в разы тяжелее']].map(([k, t]) => h('option', { value: k, selected: k === meta.source_res }, t)))),
+        h('p', { class: 'mute' }, 'Вертикальный кадр вырезается из широкого и растягивается, поэтому крупный исходник даёт больше всего чёткости. Если такого качества у видео нет, скачается лучшее из того, что есть.'),
+        h('label', { class: 'field' }, h('span', {}, 'Как собирать ролики'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { quality: e.target.value }); toast('Сохранено'); }) }, [['normal', 'Обычно: быстрее'], ['best', 'Максимум: дольше, мелкие детали чище']].map(([k, t]) => h('option', { value: k, selected: k === meta.quality }, t))))),
       h('section', { class: 'net speech' }, h('h2', {}, 'Распознавание речи'), h('div', { class: 'row' },
         h('label', { class: 'field' }, h('span', {}, 'Модель'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { whisper_model: e.target.value }); toast('Модель выбрана'); }) }, Object.entries(meta.models).map(([k, t]) => h('option', { value: k, selected: k === meta.model }, `${k}: ${t}`)))),
         h('label', { class: 'field' }, h('span', {}, 'Язык видео'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { language: e.target.value }); toast('Язык выбран'); }) }, [['ru', 'Русский'], ['en', 'Английский'], ['', 'Определять самому']].map(([k, t]) => h('option', { value: k, selected: k === (meta.language || '') }, t))))))));

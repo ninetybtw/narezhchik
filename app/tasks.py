@@ -1,5 +1,6 @@
 """Что делают фоновые задачи: импорт, расшифровка, рендер, публикация."""
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import banners, brain, captions, chat, config, db, faces, film, fon, jobs, live, llm, media, music, notify, render, rules, senses, sounds, story, transcribe
+from . import brand, banners, brain, captions, chat, config, db, faces, film, fon, jobs, live, llm, media, music, notify, render, rules, senses, sounds, story, transcribe
 from .publish import PLATFORMS
 
 MISSED_AFTER = 2 * 3600
@@ -133,10 +134,12 @@ def save_chat(id: str, msgs: list[dict]) -> None:
 def solid_of(b: dict | None, settings: dict) -> tuple[float, float]:
     """Доля непрозрачных точек баннера с учётом вырезанного фона."""
     p = banner_file(b).with_suffix(".rgba.npy") if b else None
-    if not p or not p.exists():
-        return 1.0, 1.0
     s = render.merge(render.DEFAULTS, settings)["banner"]
-    return banners.solidity(np.load(p), s["chroma_color"] if s["chroma"] else None)
+    round_ = 1 - (4 - math.pi) * banners.corner(s, b["width"], b["height"]) ** 2 / (b["width"] * b["height"]) if b else 1.0  # срезанные углы
+    if not p or not p.exists():
+        return round_, 1.0
+    whole, mid = banners.solidity(np.load(p), s["chroma_color"] if s["chroma"] else None, s["chroma_sim"])
+    return whole * round_, mid
 
 
 def save_solid(path: Path, b: dict) -> None:
@@ -176,6 +179,11 @@ def _src_error(job, text, cancelled):
         db.update("sources", job["ref"], status="error", error=text)
 
 
+def sorting(res: int) -> list[str]:
+    """Порядок выбора дорожек. res — меньшая сторона кадра, поэтому вертикальные видео не ужимаются."""
+    return [f"res:{res}", "fps", *(["vcodec:h264", "acodec:m4a"] if res <= 1080 else [])]
+
+
 def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tuple[Path, str]:
     import yt_dlp
 
@@ -208,7 +216,7 @@ def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tup
             "external_downloader_args": {"ffmpeg_i": [
                 "-rw_timeout", str(SOCKET_TIMEOUT * 1_000_000), "-reconnect", "1", "-reconnect_streamed", "1",
                 "-reconnect_on_network_error", "1", "-reconnect_delay_max", "30"]},
-            "format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"}
+            "format": "bv*+ba/b", "format_sort": sorting(db.setting("source_res", 1080))}
     try:
         import deno
 
@@ -450,17 +458,21 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
         raise media.MediaError("Баннер удалён из библиотеки. Выбери другой")
     back = db.get("fons", st["fon"]["id"]) if st["layout"] == "fon" and st["fon"]["id"] else None
     if st["layout"] == "fon" and (not back or back["status"] != "ready"):
-        raise media.MediaError("Фон под вебку не выбран или ещё не готов")
+        raise media.MediaError("Залипалка не выбрана или ещё не готова")
     song = song_of(st)
     if st["music"]["id"] and not song:
         raise media.MediaError("Трек удалён из материалов. Выбери другой или убери музыку")
+    logo = brand.logo_file(st["logo"]["id"])
+    if st["logo"]["id"] and not logo:
+        raise media.MediaError("Логотип удалён. Выбери другой или убери его")
     db.update("clips", clip["id"], status="rendering", error=None)
     ctx.progress(0, "Собираю ролик")
     clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
                           clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
                           words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
                           punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else [],
-                          sfx_file(st["sfx"]["id"]), config.MUSIC / song["file"] if song else None)
+                          sfx_file(st["sfx"]["id"]), config.MUSIC / song["file"] if song else None,
+                          logo, db.setting("quality") == "best")
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
@@ -589,6 +601,7 @@ def story_job(job: dict, ctx: jobs.Ctx) -> None:
         st = render.merge(render.DEFAULTS, s.get("base"))
         st["captions"]["chunks"], st["ads"] = None, []  # чужую рекламу закрыли при склейке
         st["speed"] = 1.0
+        st = render.merge(st, brand.default())
         if st["layout"] == "crop" and len(ev):
             st["layout"] = "blur"
         db.insert("clips", {"source_id": id, "title": s["title"], "start": 0.0, "end": end, "settings": st, "status": "draft", "description": ""})
@@ -685,14 +698,14 @@ def fon_job(job: dict, ctx: jobs.Ctx) -> None:
     part = config.FONS / f"{f['id']}.part.mp4"
     try:
         if f["kind"] == "gen":
-            ctx.progress(0, "Рисую фон")
-            fon.make(f["mode"], f["seed"], f["duration"], part, f.get("palette"), lambda p: ctx.progress(p, "Рисую фон"), ctx.cancelled)
+            ctx.progress(0, "Рисую залипалку")
+            fon.make(f["mode"], f["seed"], f["duration"], part, f.get("palette"), lambda p: ctx.progress(p, "Рисую залипалку"), ctx.cancelled)
         else:  # своё видео приводим к нужному виду: без звука, проиграет любой браузер
-            ctx.progress(0, "Готовлю фон")
+            ctx.progress(0, "Готовлю залипалку")
             src = config.FONS / f["raw"]
             media.run_ffmpeg(["-i", str(src), "-t", "600", "-an", "-vf", "scale='min(1920,iw)':-2,fps=30", "-c:v", "libx264", "-preset", "veryfast",
                               "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(part)],
-                             min(600, f["duration"]), lambda p: ctx.progress(p, "Готовлю фон"), ctx.cancelled)
+                             min(600, f["duration"]), lambda p: ctx.progress(p, "Готовлю залипалку"), ctx.cancelled)
             src.unlink(missing_ok=True)
         part.replace(out)
         info = media.probe(out)

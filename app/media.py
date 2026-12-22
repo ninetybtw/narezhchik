@@ -49,7 +49,7 @@ def run_ffmpeg(args: list[str], duration: float = 0, on_progress=None, cancelled
 def poster(src: Path, out: Path, at: float = 0) -> None:
     # sar: анаморфные записи приводим к квадратному пикселю, как и в рендере
     run_ffmpeg(["-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1",
-                "-vf", "scale=trunc(iw*sar/2)*2:ih,setsar=1", "-q:v", "4", str(out)])
+                "-vf", color_fix(src) + "scale=trunc(iw*sar/2)*2:ih,setsar=1", "-q:v", "4", str(out)])
 
 
 def probe(path: Path) -> dict:
@@ -71,6 +71,18 @@ def probe(path: Path) -> dict:
         raise MediaError(f"Не удалось прочитать файл: {e}") from e
 
 
+def color_fix(path: Path) -> str:
+    """Начало цепочки фильтров. У HD-видео без пометки таблица цветов BT.709, так его читают и браузеры, а ffmpeg взял бы BT.601."""
+    try:
+        with av.open(str(path)) as c:
+            v = c.streams.video[0].codec_context
+            if v.colorspace in (0, 2) and v.height >= 720 and (v.pix_fmt or "").startswith("yuv"):
+                return "setparams=colorspace=bt709,"
+    except (av.error.FFmpegError, OSError, IndexError, AttributeError):
+        pass
+    return ""
+
+
 def image_size(path: Path) -> tuple[int, int]:
     with av.open(str(path)) as c:
         v = c.streams.video[0]
@@ -86,7 +98,7 @@ def make_preview(src: Path, info: dict, out: Path, on_progress=None, cancelled=N
     if info["vcodec"] in ("vp8", "vp9", "libvpx-vp9") and src.suffix.lower() == ".webm":
         return src
     video = ["-c:v", "copy"] if plain else [
-        "-vf", "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
+        "-vf", color_fix(src) + "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
     run_ffmpeg(["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", *video, "-c:a", "aac", "-b:a", "128k", "-ac", "2",
                 "-movflags", "+faststart", str(out)], info["duration"], on_progress, cancelled)
     return out

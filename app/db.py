@@ -8,7 +8,7 @@ import uuid
 
 from . import config
 
-TABLES = ("sources", "clips", "banners", "fons", "sfx", "music", "streamers", "decisions", "templates", "advertisers", "accounts", "posts", "jobs",
+TABLES = ("sources", "clips", "banners", "fons", "sfx", "music", "logos", "fonts", "brands", "streamers", "decisions", "templates", "advertisers", "accounts", "posts", "jobs",
           "settings")
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None

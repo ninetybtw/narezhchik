@@ -129,5 +129,5 @@ def test_missing_fon_is_explained(api, src):  # noqa: F811
     c = ok(api.post(f"/api/sources/{src['id']}/clips", json={"moments": [{"start": 1, "end": 3}], "settings": {"layout": "fon"}}))[0]
     ok(api.post("/api/render", json={"ids": [c["id"]]}))
     drain()
-    assert "Фон" in db.get("clips", c["id"])["error"]
+    assert "Залипалка" in db.get("clips", c["id"])["error"]
     assert render.DEFAULTS["layout"] == "blur" and subprocess and config

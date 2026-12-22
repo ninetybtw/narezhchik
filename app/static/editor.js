@@ -1,19 +1,25 @@
 // Рабочее место: дорожка, список роликов, кадр и настройки.
 import { act, api, debounce, fill, h, parseTime, plural, time, toast } from './lib.js';
 import { LOOKS, merge, shuffle } from './looks.js';
-import { FONTS, Stage, fontsReady } from './stage.js';
+import { FONTS, Stage, fontsReady, ownFonts } from './stage.js';
 import { storyForm } from './story.js';
 
 const NAMES = { draft: 'не собран', queued: 'в очереди', rendering: 'собирается', done: 'готов', error: 'ошибка' };
-const MODES = { full: 'Весь ролик', once: 'Один раз', middle: 'Посередине, раз в минуту', early: 'В начале, раз в минуту', pause: 'На стоп-кадре' };
+const MODES = { full: 'Весь ролик', once: 'Один раз', middle: 'Посередине, раз в минуту', early: 'В начале, раз в минуту', every: 'Повторять', pause: 'На стоп-кадре' };
 const STOPS = { blur: 'Размыть', dim: 'Затемнить', gray: 'Обесцветить', none: 'Не менять' };
-const LAYOUTS = { blur: 'Размытый фон', crop: 'На весь экран', split: 'Вебка + игра', fon: 'Вебка + фон', cam: 'Только вебка' };
+const LAYOUTS = { blur: 'Размытый фон', crop: 'На весь экран', split: 'Вебка + игра', fon: 'С залипалкой', cam: 'Только вебка' };
+
+const ENTER = { none: 'Сразу', fade: 'Проявиться', pop: 'Выпрыгнуть', left: 'Слева', right: 'Справа', up: 'Снизу', down: 'Сверху' };
+const IDLE = { none: 'Стоит', breathe: 'Дышит', sway: 'Плавает', shake: 'Вздрагивает' };
+const ANIM = { none: 'Сразу', pop: 'Выпрыгивает', rise: 'Всплывает' };
+const CORNERS = { '0.05,0.09': '↖', '0.5,0.09': '↑', '0.95,0.09': '↗', '0.05,0.76': '↙', '0.5,0.76': '↓', '0.95,0.76': '↘' };
 
 export async function editor(root, id, meta, clipId) {
   let src = await api('GET', `/api/sources/${id}`);
   let banners = await api('GET', '/api/banners'), templates = await api('GET', '/api/templates');
   let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready'), sfx = await api('GET', '/api/sfx'), songs = await api('GET', '/api/music'), people = await api('GET', '/api/streamers'), vary = localStorage.vary === '1';
-  await fontsReady;
+  let logos = await api('GET', '/api/logos'), brands = await api('GET', '/api/brands');
+  await Promise.all([fontsReady, ownFonts(await api('GET', '/api/fonts'))]);
   let clip = null, peeked = null, building = null, tab = 'frame', checks = { checks: [], windows: [] }, picked = new Set(src.moments.map((_, i) => i));
   let len = { min_len: 20, max_len: 45, count: 10 }, zoomWave = [];
 
@@ -40,7 +46,7 @@ export async function editor(root, id, meta, clipId) {
       playBtn.textContent = stage.playing ? 'Пауза' : 'Смотреть'; drawTape(); drawZoom(); },
   });
 
-  stage.punchCfg = meta.punch; stage.beatCfg = meta.punch_beat;
+  stage.punchCfg = meta.punch; stage.beatCfg = meta.punch_beat; stage.grades = meta.grades;
   // ---------- сохранение ----------
   const save = debounce(async () => {
     const c = clip, body = { settings: { ...c.settings, captions: { ...c.settings.captions } } };
@@ -66,7 +72,7 @@ export async function editor(root, id, meta, clipId) {
     stage.setClip(c);
     stage.setBanner(banners.find(b => b.id === c.settings.banner.id) || null);
     stage.setFon(fons.find(f => f.id === c.settings.fon.id) || null);
-    stage.setSong(songs.find(m => m.id === c.settings.music.id) || null);
+    stage.setSong(songs.find(m => m.id === c.settings.music.id) || null); stage.setLogo(logos.find(x => x.id === c.settings.logo.id) || null);
     seek.max = stage.length;
     safeZone(); lock(); list(); bar(); tabs(); trim(); loadZoom(); check();
     stage.chunks = await api('GET', `/api/clips/${c.id}/captions`);
@@ -169,7 +175,7 @@ export async function editor(root, id, meta, clipId) {
     if (peeked === m) return stage.toggle();
     peeked = m; clip = null;
     stageBox.classList.remove('empty'); el.trim.hidden = true; right.classList.add('empty'); el.checks.hidden = true;
-    stage.setBanner(null); stage.setSong(null); stage.pause = null; stage.windows = []; stage.overlays = []; stage.chunks = [];
+    stage.setBanner(null); stage.setSong(null); stage.setLogo(null); stage.pause = null; stage.windows = []; stage.overlays = []; stage.chunks = [];
     stage.setClip({ start: m.start, end: m.end, settings: merge(meta.defaults, {}) });
     stage.toggle();
   }
@@ -294,7 +300,7 @@ export async function editor(root, id, meta, clipId) {
         clip.error ? h('p', { class: 'err' }, clip.error) : '');
     }
   }
-  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', music: 'Музыка', style: 'Стиль' };
+  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', music: 'Музыка', brand: 'Бренд', style: 'Шаблоны' };
   function tabs() {
     fill(el.tabs, ...Object.entries(TABS).map(([k, n]) => h('button', { role: 'tab', 'aria-selected': String(k === tab), onclick: () => { tab = k; tabs(); } }, n)));
     panel();
@@ -312,22 +318,24 @@ export async function editor(root, id, meta, clipId) {
 
   function panel() {
     if (!clip) return;
-    el.trim.hidden = false;
+    el.trim.hidden = false; stage.peekOutro = tab === 'brand';
     const s = S(), P = {
       frame: () => [choice(LAYOUTS, s, 'layout', () => { if (s.layout === 'fon' && !stage.fon && fons[0]) pickFon(fons[0]); }),
         s.layout === 'blur' && range('Приближение', s, 'zoom', 1, Math.max(1.05, src.width / src.height * 16 / 9), .01, v => '×' + v.toFixed(2)),
         s.layout === 'fon' && fonPanel(s.fon),
-        ['split', 'fon', 'cam'].includes(s.layout) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true),
+        needFace(s) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true),
           h('div', { class: 'row' }, !src.story && h('button', { onclick: act(async () => { const c = clip, top = s.layout === 'cam' ? 1 : s.split.ratio, x = await api('POST', `/api/sources/${id}/face`, { aspect: 1080 / (1920 * top) }); if (c !== clip) return; s.split.face = x.face; touched(); panel(); }) }, 'Найти лицо'), remember({ face: s.split.face }))],
-        ['split', 'fon'].includes(s.layout) && [range('Высота вебки', s.split, 'ratio', .2, .7, .01, pct), choice({ top: 'Вебка сверху', bottom: 'Вебка снизу' }, s.split, 'pos')],
+        ['split', 'fon'].includes(s.layout) && [range(needFace(s) ? 'Высота вебки' : 'Высота видео', s.split, 'ratio', .2, .7, .01, pct), choice(needFace(s) ? { top: 'Вебка сверху', bottom: 'Вебка снизу' } : { top: 'Видео сверху', bottom: 'Видео снизу' }, s.split, 'pos'),
+          !needFace(s) && h('button', { onclick: () => { s.split.ratio = Math.round(Math.min(.7, Math.max(.2, 9 / 16 * src.height / src.width)) * 100) / 100; touched(); panel(); } }, 'Показать кадр без обрезки')],
         s.layout === 'crop' && [range('Приближение', s, 'zoom', 1, 2.5, .01, v => '×' + v.toFixed(2)),
           src.inner < 1 && h('button', { onclick: () => { s.zoom = Math.ceil(100 / src.inner) / 100; touched(); panel(); } }, 'Убрать чёрные полосы'),
           h('button', { onclick: act(async () => { const c = clip, x = await api('POST', `/api/clips/${c.id}/follow`); if (c !== clip) return; s.follow = x.follow; touched(); panel(); toast(x.follow.length > 1 ? `Кадр будет держать героя: ${plural(x.follow.length, 'план', 'плана', 'планов')}` : 'Герой всё время в одном месте'); }) }, s.follow.length ? 'Найти героя заново' : 'Держать героя в кадре'),
           s.follow.length ? h('button', { class: 'quiet', onclick: () => { s.follow = []; touched(); panel(); } }, 'Двигать кадр вручную') : null],
-        ((s.layout === 'crop' && !s.follow.length) || s.layout === 'split' || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
+        ((s.layout === 'crop' && !s.follow.length) || s.layout === 'split' || (s.layout === 'fon' && s.fon.top === 'full') || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
         !src.story && h('details', { open: s.ads.length > 0 }, h('summary', {}, s.ads.length ? `Чужая реклама закрыта: ${s.ads.length}` : 'Закрыть чужую рекламу'),
           h('p', { class: 'mute' }, 'Обведи баннеры, которые висят на записи: в ролике они будут размыты.'), rects(s.ads, false),
           s.ads.length ? remember({ ads: s.ads }) : null, s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
+        qualityNote(s), h('details', { open: s.look.clean || s.look.sharp > 0 }, h('summary', {}, 'Чёткость и шум'), range('Резкость', s.look, 'sharp', 0, 1, .05, v => v ? pct(v) : 'не трогать'), toggle('Убрать шум и квадраты сжатия', s.look, 'clean'), h('p', { class: 'mute' }, 'Видно только в собранном ролике. Резкости хватает 30–50%, больше уже режет глаз.')),
         toggle('Приближать на сильных фразах', s.punch, 'on', panel), s.punch.on && h('p', { class: 'mute' }, checks.punches?.length ? `Приближу ${plural(checks.punches.length, 'раз', 'раза', 'раз')}: ${checks.punches.map(t => time(t)).join(', ')}` : 'Резких мест в этом куске пока не видно.'),
         s.punch.on && (sfx.length ? h('label', { class: 'field' }, h('span', {}, 'Звук на приближении'), h('select', { onchange: e => { s.sfx.id = e.target.value || null; touched(); } }, h('option', { value: '' }, 'Без звука'), sfx.map(x => h('option', { value: x.id, selected: x.id === s.sfx.id }, x.name)))) : h('p', { class: 'mute' }, 'Звуки для приближения можно загрузить в «Материалах».')),
         toggle('Полоса прогресса', s.bar, 'on', panel), s.bar.on && color('Цвет полосы', s.bar, 'color'),
@@ -340,9 +348,19 @@ export async function editor(root, id, meta, clipId) {
       captions: () => captionsPanel(s.captions),
       hook: hookPanel,
       music: musicPanel,
+      brand: brandPanel,
       style: stylePanel,
     };
     fill(el.panel, profileRow(), ...P[tab]().flat(9).filter(Boolean));
+  }
+
+  const needFace = s => ['split', 'cam'].includes(s.layout) || (s.layout === 'fon' && s.fon.top !== 'full');
+  function qualityNote(s) { // во сколько раз растянут исходник
+    const vw = src.width, vh = src.height, top = 1920 * s.split.ratio, f = s.split.face;
+    const k = { crop: Math.max(1080 / vw, 1920 / vh) * s.zoom, cam: Math.max(1080 / f[2] / vw, 1920 / f[3] / vh), blur: Math.min(1080 / vw, 1920 / vh) * s.zoom,
+      split: Math.max(1080 / f[2] / vw, top / f[3] / vh), fon: needFace(s) ? Math.max(1080 / f[2] / vw, top / f[3] / vh) : Math.max(1080 / vw, top / vh) }[s.layout];
+    if (!(k > 1.7) || (needFace(s) && blankFace(f))) return null;
+    return h('p', { class: 'mute' }, `${needFace(s) ? 'Вебка растянута' : 'Кадр растянут'} в ${k.toFixed(1).replace('.', ',')} раза: исходник ${vw}×${vh}. `, Math.min(vw, vh) <= 1080 && src.url ? ['Будет чётче, если видео есть в 1440p или 4K: выбери качество в ', h('a', { href: '#/settings' }, 'Настройках'), ' и скачай заново.'] : 'Чётче сделает только исходник крупнее.');
   }
 
   function profileRow() {
@@ -398,7 +416,9 @@ export async function editor(root, id, meta, clipId) {
       try { for (const f of e.target.files) { const n = await api('PUT', `/api/banners/upload?name=${encodeURIComponent(f.name)}`, f); banners.unshift(n); pick(n); } } catch (err) { toast(err.message, true); } } });
     const pick = n => {
       b.id = n?.id || null; stage.setBanner(n);
-      if (n) { const tall = n.height / n.width * 9 / 16; if (b.w * tall > .6) b.w = Math.round(.5 / tall * 100) / 100; b.x = Math.round((1 - b.w) / 2 * 1000) / 1000; b.y = Math.min(b.y, Math.max(0, .8 - b.w * tall)); fit(profile()); }
+      if (n?.look) Object.assign(b, structuredClone(n.look));
+      else if (n) { const tall = n.height / n.width * 9 / 16; if (b.w * tall > .6) b.w = Math.round(.5 / tall * 100) / 100; b.x = Math.round((1 - b.w) / 2 * 1000) / 1000; b.y = Math.min(b.y, Math.max(0, .8 - b.w * tall)); }
+      if (n) fit(profile());
       touched(); panel();
     };
     return [h('div', { class: 'shelf' }, h('button', { class: 'none', 'aria-pressed': String(!cur), onclick: () => pick(null) }, 'Без баннера'),
@@ -406,21 +426,28 @@ export async function editor(root, id, meta, clipId) {
       h('label', { class: 'add' }, 'Загрузить', add)),
     cur ? [h('p', { class: 'mute' }, 'Двигай баннер прямо в кадре, тяни за угол, чтобы изменить размер.'),
       range('Ширина', b, 'w', .1, 1.2, .01, pct),
+      h('div', { class: 'choice' }, [['Сверху', 0], ['По центру', .5], ['Снизу', 1]].map(([n, k]) => h('button', { onclick: () => { const [a, z] = stage.safe, hh = b.w * 9 / 16 * cur.height / cur.width; b.x = Math.round((1 - b.w) / 2 * 1000) / 1000; b.y = Math.round(Math.max(0, a + (1 - a - z - hh) * k) * 1000) / 1000; touched(); } }, n))),
       h('div', { class: 'field' }, h('span', {}, 'Когда показывать'), choice(MODES, b, 'mode')),
       b.mode === 'pause' && [h('p', { class: 'mute' }, 'Ролик замрёт, баннер проиграется целиком, потом ролик продолжится. Так баннер заметнее всего.'), toggle('Найти место самому: на стыке или в паузе речи', b, 'auto', panel),
         b.auto && choice({ middle: 'В середине', early: 'В начале' }, b, 'where'), h('div', { class: 'field' }, h('span', {}, 'Что со стоп-кадром'), choice(STOPS, b, 'stop'))],
-      (b.mode === 'once' || (b.mode === 'pause' && !b.auto)) && range('С какой секунды', b, 'at', 0, Math.max(1, Math.floor(stage.base)), .5, v => v + ' сек'),
+      b.mode === 'every' && range('Раз в сколько секунд', b, 'gap', 5, 60, 1, v => v + ' сек'),
+      (b.mode === 'once' || b.mode === 'every' || (b.mode === 'pause' && !b.auto)) && range('С какой секунды', b, 'at', 0, Math.max(1, Math.floor(stage.base)), .5, v => v + ' сек'),
       b.mode !== 'full' && range('Сколько секунд', b, 'dur', 0, 20, .5, v => v ? v + ' сек' : cur.duration ? `как в файле, ${cur.duration.toFixed(1)}` : '5 сек'),
       cur.has_audio ? [toggle('Звук баннера', b, 'sound', panel), b.sound && range('Громкость баннера', b, 'volume', .1, 2, .05, pct), b.sound && b.mode !== 'pause' && toggle('Приглушать исходник, пока звучит баннер', b, 'duck')] : null,
-      toggle('Вырезать однотонный фон', b, 'chroma', panel), b.chroma && color('Цвет фона', b, 'chroma_color'),
-      range('Непрозрачность', b, 'opacity', .2, 1, .05, pct), b.mode !== 'full' && toggle('Плавное появление', b, 'fade')] : h('p', { class: 'mute' }, 'Выбери баннер или загрузи свой: картинку, GIF или видео.')];
+      toggle('Вырезать однотонный фон', b, 'chroma', panel), b.chroma && [color('Цвет фона', b, 'chroma_color'), range('Сколько вырезать', b, 'chroma_sim', .05, .45, .01, pct)],
+      b.mode !== 'full' && h('div', { class: 'field' }, h('span', {}, 'Как появляется'), choice(ENTER, b, 'enter', () => { b.fade = b.enter !== 'none'; })),
+      h('div', { class: 'field' }, h('span', {}, 'Движение'), choice(IDLE, b, 'idle')),
+      h('details', { open: b.radius > 0 || b.border > 0 || b.opacity < 1 }, h('summary', {}, 'Углы, рамка, прозрачность'), range('Скругление углов', b, 'radius', 0, .5, .01, v => v ? pct(v * 2) : 'нет'), range('Рамка', b, 'border', 0, 30, 1, v => v ? v + ' px' : 'нет', () => {}), color('Цвет рамки', b, 'border_color'), range('Непрозрачность', b, 'opacity', .2, 1, .05, pct)),
+      h('div', { class: 'row' }, h('button', { onclick: act(async () => { const { id: _, ...look } = b; Object.assign(cur, await api('PATCH', `/api/banners/${cur.id}`, { look })); toast('Запомнил: этот баннер всегда будет вставать так же'); panel(); }) }, 'Запомнить для этого баннера'), cur.look && h('button', { class: 'quiet', onclick: act(async () => { await api('PATCH', `/api/banners/${cur.id}`, { look: null }); cur.look = null; panel(); toast('Забыл настройки баннера'); }) }, 'Забыть'))] : h('p', { class: 'mute' }, 'Выбери баннер или загрузи свой: картинку, GIF или видео.')];
   }
 
+  const fontPick = o => h('div', { class: 'field' }, h('span', {}, 'Шрифт'), choice(Object.fromEntries(Object.entries(FONTS).map(([k, f]) => [k, f.name])), o, 'font'));
   const textStyle = o => [
-    h('div', { class: 'field' }, h('span', {}, 'Шрифт'), choice(Object.fromEntries(Object.entries(FONTS).map(([k, f]) => [k, f.name])), o, 'font')),
+    fontPick(o),
     range('Размер', o, 'size', 50, 220, 2, v => v),
     h('div', { class: 'row' }, color('Текст', o, 'color'), o.style === 'box' && color('Плашка', o, 'box_color'), (o.style === 'karaoke' || o === S().hook) && color(o === S().hook ? 'Главное слово' : 'Текущее слово', o, 'accent')),
-    h('div', { class: 'field' }, h('span', {}, 'Вид'), choice(o === S().captions ? { karaoke: 'Подсветка слова', bold: 'С обводкой', box: 'На плашке' } : { box: 'На плашке', bold: 'С обводкой' }, o, 'style'))];
+    h('div', { class: 'field' }, h('span', {}, 'Вид'), choice(o === S().captions ? { karaoke: 'Подсветка слова', word: 'По одному слову', bold: 'С обводкой', box: 'На плашке' } : { box: 'На плашке', bold: 'С обводкой' }, o, 'style', panel)),
+    h('div', { class: 'field' }, h('span', {}, 'Как появляется'), choice(ANIM, o, 'anim'))];
 
   function captionsPanel(o) {
     const st = src.transcript;
@@ -441,14 +468,38 @@ export async function editor(root, id, meta, clipId) {
 
   function stylePanel() {
     const name = h('input', { placeholder: 'CS2 + TopSkin', 'aria-label': 'Название шаблона' });
-    return [h('div', { class: 'looks' }, LOOKS.map(l => h('button', { class: 'idea', onclick: () => { if (l.needs === 'fon' && !fons.length) return toast('Сначала нарисуй или загрузи фон в разделе «Материалы»', true); wear(merge(S(), l.set)); } }, l.name, h('small', {}, l.hint)))),
+    return [h('div', { class: 'looks' }, LOOKS.map(l => h('button', { class: 'idea', onclick: () => { if (l.needs === 'fon' && !fons.length) return toast('Сначала нарисуй или загрузи залипалку в разделе «Материалы»', true); wear(merge(S(), l.set)); } }, l.name, h('small', {}, l.hint)))),
       h('button', { onclick: () => wear(shuffle(S())) }, 'Другие цвета и шрифт'),
-      h('p', { class: 'mute' }, 'Шаблон запоминает всё оформление: кадр, баннер, субтитры, заказчика. Тексты у каждого ролика остаются свои.'),
+      h('p', { class: 'mute' }, 'Шаблон запоминает всё оформление: кадр, баннер, субтитры, бренд, заказчика. Надпись у каждого ролика остаётся своя.'),
       src.clips.length > 1 && h('button', { onclick: act(async () => { await save.flush(); const r = await api('POST', `/api/clips/${clip.id}/apply-style`); await refresh(); toast(`Оформление перенесено: ${plural(r.count, 'ролик', 'ролика', 'роликов')}`); }) }, 'Применить ко всем роликам этого видео'),
       h('div', { class: 'row' }, name, h('button', { onclick: act(async () => { if (!name.value.trim()) throw new Error('Дай шаблону название'); templates.push(await api('POST', '/api/templates', { name: name.value, settings: S() })); panel(); toast('Шаблон сохранён'); }) }, 'Сохранить')),
       templates.map(t => h('div', { class: 'tpl' }, h('b', {}, t.name),
         h('button', { onclick: () => wear(merge(meta.defaults, t.settings)) }, 'Применить'),
         h('button', { class: 'quiet danger', onclick: act(async () => { await api('DELETE', `/api/templates/${t.id}`); templates = templates.filter(x => x !== t); panel(); }) }, 'Удалить')))];
+  }
+
+  function brandPanel() {
+    const s = S(), g = s.logo, now = brands.find(b => b.default), name = h('input', { value: now?.name || '', placeholder: 'Название канала', 'aria-label': 'Название стиля' });
+    const pick = x => { g.id = x?.id || null; stage.setLogo(x); touched(); panel(); };
+    const add = h('input', { type: 'file', accept: '.png,.jpg,.jpeg,.webp', hidden: true, onchange: act(async e => { const f = e.target.files[0]; if (!f) return; const x = await api('PUT', `/api/logos/upload?name=${encodeURIComponent(f.name)}`, f); logos.unshift(x); pick(x); }) });
+    const area = (o, ph) => h('textarea', { rows: 2, value: o.text, placeholder: ph, oninput: e => { o.text = e.target.value; touched(); } });
+    return [
+      h('p', { class: 'mute' }, 'Логотип, подпись, цвета и шрифт, по которым узнают канал. Сохрани один раз, и новые ролики будут сразу в этом стиле.'),
+      h('div', { class: 'row' }, name, h('button', { class: 'main', onclick: act(async () => { const b = await api('POST', '/api/brands', { name: name.value, settings: s }); brands = [...brands.filter(x => x.id !== b.id).map(x => ({ ...x, default: false })), b]; panel(); toast(`Стиль «${b.name}» сохранён, новые ролики начнутся с него`); }) }, 'Сохранить стиль')),
+      brands.map(b => h('div', { class: 'tpl' }, h('b', {}, b.name), h('button', { onclick: () => wear(merge(s, b.settings)) }, 'Надеть'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: b.default, onchange: act(async e => { brands = await api('PATCH', `/api/brands/${b.id}`, { default: e.target.checked }); panel(); }) }), 'на новые'),
+        h('button', { class: 'quiet danger', onclick: act(async () => { if (!confirm(`Удалить стиль «${b.name}»?`)) return; await api('DELETE', `/api/brands/${b.id}`); brands = brands.filter(x => x !== b); panel(); }) }, 'Удалить'))),
+      h('h3', {}, 'Цвет картинки'), choice({ null: 'Как есть', ...Object.fromEntries(Object.entries(meta.grades).map(([k, x]) => [k, x.name])) }, s.look, 'grade', () => { if (s.look.grade === 'null') s.look.grade = null; }),
+      s.look.grade && range('Сила', s.look, 'power', .1, 1, .05, pct),
+      h('h3', {}, 'Логотип'), h('div', { class: 'shelf' }, h('button', { class: 'none', 'aria-pressed': String(!stage.logo), onclick: () => pick(null) }, 'Без логотипа'),
+        logos.map(x => h('button', { 'aria-pressed': String(x.id === g.id), title: x.name, onclick: () => pick(x) }, h('img', { src: `/media/logo/${x.id}`, alt: x.name }))), h('label', { class: 'add' }, 'Загрузить', add)),
+      stage.logo && [h('p', { class: 'mute' }, 'Двигай логотип в кадре, тяни за угол, чтобы изменить размер.'), range('Размер', g, 'w', .05, .6, .01, pct), range('Непрозрачность', g, 'opacity', .2, 1, .05, pct),
+        h('div', { class: 'choice' }, Object.entries(CORNERS).map(([k, n]) => h('button', { 'aria-label': 'Место логотипа ' + n, onclick: () => { const [x, y] = k.split(',').map(Number), hh = stage.logoBox().h / 1920; g.x = Math.round((x < .3 ? x : x > .7 ? x - g.w : .5 - g.w / 2) * 1000) / 1000; g.y = Math.round((y > .5 ? y - hh : y) * 1000) / 1000; touched(); } }, n))),
+        h('button', { class: 'quiet danger', onclick: act(async () => { const x = stage.logo; if (!confirm(`Удалить логотип «${x.name}» совсем?`)) return; await api('DELETE', `/api/logos/${x.id}`); logos = logos.filter(k => k !== x); pick(null); }) }, 'Удалить логотип')],
+      h('h3', {}, 'Подпись канала'), area(s.tag, '@мойканал'), h('p', { class: 'mute' }, 'Висит весь ролик. Место выбери мышью в кадре.'),
+      s.tag.text.trim() ? [range('Размер', s.tag, 'size', 24, 110, 2, v => v), range('Непрозрачность', s.tag, 'opacity', .2, 1, .05, pct), fontPick(s.tag), color('Цвет', s.tag, 'color')] : null,
+      h('h3', {}, 'Концовка'), area(s.outro, 'Полный стрим в профиле'), h('p', { class: 'mute' }, 'Плашка выпрыгнет в самом конце и позовёт подписаться.'),
+      s.outro.text.trim() ? [range('Сколько секунд', s.outro, 'dur', 1, 6, .5, v => v + ' сек'), range('Высота в кадре', s.outro, 'y', .1, .85, .01, pct), range('Размер', s.outro, 'size', 40, 150, 2, v => v), fontPick(s.outro), h('div', { class: 'row' }, color('Текст', s.outro, 'color'), color('Плашка', s.outro, 'box_color'))] : null];
   }
 
   function hookPanel() {
@@ -485,9 +536,9 @@ export async function editor(root, id, meta, clipId) {
     stage.setFon(f); touched();
   }
   function fonPanel(o) {
-    if (!fons.length) return h('p', {}, 'Фонов пока нет. ', h('a', { href: '#/banners' }, 'Нарисовать или загрузить'), ' можно в разделе «Материалы».');
-    return [h('div', { class: 'shelf' }, fons.map(f => h('button', { 'aria-pressed': String(f.id === o.id), title: f.name, onclick: () => { pickFon(f); panel(); } }, h('img', { src: `/media/fon/${f.id}?poster=true`, alt: f.name })))),
-      stage.fon && h('button', { onclick: () => pickFon(stage.fon) }, 'Другой кусок этого фона'),
+    if (!fons.length) return h('p', {}, 'Залипалок пока нет. ', h('a', { href: '#/banners' }, 'Нарисовать или загрузить'), ' можно в разделе «Материалы».');
+    return [choice({ cam: 'Вебка и залипалка', full: 'Весь кадр и залипалка' }, o, 'top'), h('div', { class: 'shelf' }, fons.map(f => h('button', { 'aria-pressed': String(f.id === o.id), title: f.name, onclick: () => { pickFon(f); panel(); } }, h('img', { src: `/media/fon/${f.id}?poster=true`, alt: f.name })))),
+      stage.fon && h('button', { onclick: () => pickFon(stage.fon) }, 'Другой кусок этой залипалки'), range('Темп залипалки', o, 'speed', .5, 2, .05, v => '×' + v.toFixed(2)),
       range('Место под надпись', o, 'room', 0, 300, 10, v => v ? `${Math.round(v / 19.2)}%` : 'нет')];
   }
 
@@ -520,15 +571,16 @@ export async function editor(root, id, meta, clipId) {
     if (next.layout === 'fon' && !next.fon.id && fons[0]) next.fon.id = fons[0].id;
     stage.setFon(fons.find(f => f.id === next.fon.id) || null); if (!stage.fon) next.fon.id = null;
     next.follow = own.follow; stage.setSong(songs.find(m => m.id === next.music.id) || null); if (!stage.song) next.music.id = null;
+    stage.setLogo(logos.find(x => x.id === next.logo.id) || null); if (!stage.logo) next.logo.id = null;
     if (next.captions.on && src.transcript !== 'ready') next.captions.on = false;
     safeZone(); touched();
-    if (['split', 'fon', 'cam'].includes(next.layout) && blankFace(next.split.face)) { tab = 'frame'; tabs(); toast('Теперь обведи вебку на кадре справа'); } else panel();
+    if (needFace(next) && blankFace(next.split.face)) { tab = 'frame'; tabs(); toast('Теперь обведи вебку на кадре справа'); } else panel();
   }
 
   const blankFace = f => String(f) === String(meta.defaults.split.face);
   function showChecks() { // выполненное сворачиваем в счётчик, на виду только то, что надо исправить
     const all = [...checks.checks];
-    if (clip && ['split', 'fon', 'cam'].includes(S().layout) && blankFace(S().split.face)) all.push({ ok: false, text: 'Обведи вебку во вкладке «Кадр»' });
+    if (clip && needFace(S()) && blankFace(S().split.face)) all.push({ ok: false, text: 'Обведи вебку во вкладке «Кадр»' });
     const hard = all.filter(c => c.ok !== null), done = hard.filter(c => c.ok).length, left = all.filter(c => !c.ok);
     const p = profile();
     fill(el.checks, hard.length || left.length ? [

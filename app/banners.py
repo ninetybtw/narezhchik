@@ -15,6 +15,7 @@ def windows(b: dict, duration: float, banner: dict | None, pause: tuple[float, f
     once   — один раз с секунды `at`;
     middle — посередине; от минуты и дольше — на 0:30 каждой минуты (правило TopSkin);
     early  — в первых 30% ролика и дальше раз в минуту (правило DogDrop);
+    every  — с секунды `at` и дальше каждые `gap` секунд;
     pause  — ролик замирает, и баннер идёт поверх стоп-кадра.
     """
     if not banner or duration <= 0:
@@ -40,6 +41,9 @@ def windows(b: dict, duration: float, banner: dict | None, pause: tuple[float, f
         starts = [duration / 2 - dur / 2] if duration < 60 else [30 + 60 * k for k in range(int(duration // 60))]
     elif mode == "early":
         starts = [0.15 * min(duration, 60) + 60 * k for k in range(max(1, int(-(-duration // 60))))]
+    elif mode == "every":
+        gap, at = max(dur + 1, float(b.get("gap") or 20)), max(0.0, min(float(b.get("at") or 0), duration - dur))
+        starts = [at + gap * k for k in range(int((duration - dur - at) // gap) + 1)]
     else:
         raise ValueError(f"Неизвестный режим баннера: {mode}")
     out = []
@@ -78,6 +82,62 @@ def pause(b: dict, base: float, banner: dict | None, words: list[dict] = (), joi
     return r(mid), d
 
 
+def corner(b: dict, pw: float, ph: float) -> float:
+    """Радиус скругления в точках."""
+    return max(0.0, min(0.5, float(b.get("radius") or 0))) * min(pw, ph)
+
+
+def frame(b: dict, pw: int, ph: int) -> tuple[bytes | None, bytes | None]:
+    """PNG для ffmpeg: маска скругления и рамка. Чего нет в настройках, то None."""
+    import cv2
+
+    r, line = corner(b, pw, ph), max(0, min(60, int(b.get("border") or 0)))
+    if r < 1 and not line:
+        return None, None
+    y, x = np.mgrid[0:ph, 0:pw] + 0.5
+    dx, dy = np.abs(x - pw / 2) - (pw / 2 - r), np.abs(y - ph / 2) - (ph / 2 - r)
+    d = np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) + np.minimum(np.maximum(dx, dy), 0) - r  # расстояние до края
+    inside = np.clip(0.5 - d, 0, 1)
+    png = lambda a: cv2.imencode(".png", a)[1].tobytes()  # noqa: E731
+    mask = png((inside * 255).round().astype(np.uint8)) if r >= 1 else None
+    if not line:
+        return mask, None
+    h = str(b.get("border_color") or "#ffffff").lstrip("#")
+    ring = np.zeros((ph, pw, 4), np.uint8)
+    ring[..., :3] = [int(h[i:i + 2], 16) for i in (4, 2, 0)]
+    ring[..., 3] = (inside * np.clip(d + line + 0.5, 0, 1) * 255).round()
+    return mask, png(ring)
+
+
+IN, OUT = 0.35, 0.25  # секунды на появление и уход
+
+
+def motion(b: dict, t0: float, t1: float, x: float, y: float, w: int, h: int, W: int, H: int) -> tuple[str, str, str | None]:
+    """Выражения ffmpeg: x, y и масштаб баннера. Числа те же, что в stage.js."""
+    enter = b.get("enter", "fade") if b.get("fade", True) and b.get("mode") != "full" and t1 - t0 > 1 else "none"
+    idle = b.get("idle", "none")
+    T = f"(t-{t0:.3f})"
+    k = f"(1-pow(1-clip({T}/{IN},0,1),3))*(1-pow(1-clip(({t1:.3f}-t)/{OUT},0,1),3))"
+    dx, dy, z = "0", "0", "1"
+    if enter == "left":
+        dx = f"(1-{k})*{-(x + w):.1f}"
+    elif enter == "right":
+        dx = f"(1-{k})*{W - x:.1f}"
+    elif enter == "up":
+        dy = f"(1-{k})*{H - y:.1f}"
+    elif enter == "down":
+        dy = f"(1-{k})*{-(y + h):.1f}"
+    elif enter == "pop":
+        z = f"{k}*(1+0.18*sin(PI*clip({T}/{IN},0,1)))"
+    if idle == "breathe":
+        z += f"*(1+0.03*sin(2*PI*{T}/1.8))"
+    elif idle == "sway":
+        dy += f"+12*sin(2*PI*{T}/2.2)"
+    elif idle == "shake":  # короткий толчок раз в 3 секунды
+        dx += f"+22*sin(50*mod({T},3))*exp(-7*mod({T},3))"
+    return f"{x + w / 2:.1f}+{dx}-overlay_w/2", f"{y + h / 2:.1f}+{dy}-overlay_h/2", None if z == "1" else z
+
+
 def box(b: dict, banner: dict) -> tuple[float, float, float, float]:
     """x, y, w, h в долях кадра 9:16; высота следует из пропорций баннера."""
     w = float(b.get("w", 0.9))
@@ -92,7 +152,7 @@ def visible_area(b: dict, banner: dict) -> float:
     return vw * vh
 
 
-def solidity(rgba: np.ndarray, chroma: str | None) -> tuple[float, float]:
+def solidity(rgba: np.ndarray, chroma: str | None, sim: float = KEY[0]) -> tuple[float, float]:
     """Доля непрозрачных точек во всём баннере и в его середине. Формула цвета — та же, что у chromakey."""
     a = rgba[..., 3].astype(float) / 255
     if chroma:
@@ -100,7 +160,7 @@ def solidity(rgba: np.ndarray, chroma: str | None) -> tuple[float, float]:
         uv = lambda r, g, b: (-.169 * r - .331 * g + .5 * b, .5 * r - .419 * g - .081 * b)  # noqa: E731
         u0, v0 = uv(*(int(c[i:i + 2], 16) for i in (0, 2, 4)))
         u, v = uv(*(rgba[..., i].astype(float) for i in range(3)))
-        a = a * np.clip((np.hypot(u - u0, v - v0) / 360 - KEY[0]) / KEY[1], 0, 1)
+        a = a * np.clip((np.hypot(u - u0, v - v0) / 360 - sim) / KEY[1], 0, 1)
     solid = a > 0.5
     h, w = solid.shape
     return float(solid.mean()), float(solid[h // 4: max(h // 4 + 1, h * 3 // 4), w // 4: max(w // 4 + 1, w * 3 // 4)].mean())
