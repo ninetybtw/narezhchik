@@ -71,6 +71,15 @@ def probe(path: Path) -> dict:
         raise MediaError(f"Не удалось прочитать файл: {e}") from e
 
 
+def length(path: Path) -> float:
+    """Длительность любого файла, в том числе без картинки."""
+    try:
+        with av.open(str(path)) as c:
+            return round((c.duration or 0) / 1e6, 3)
+    except (av.error.FFmpegError, OSError) as e:
+        raise MediaError(f"Не удалось прочитать файл: {e}") from e
+
+
 def color_fix(path: Path) -> str:
     """Начало цепочки фильтров. У HD-видео без пометки таблица цветов BT.709, так его читают и браузеры, а ffmpeg взял бы BT.601."""
     try:

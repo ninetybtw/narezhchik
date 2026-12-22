@@ -206,7 +206,16 @@ def sorting(res: int) -> list[str]:
     return [f"res:{res}", "fps", *(["vcodec:h264", "acodec:m4a"] if res <= 1080 else [])]
 
 
-def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tuple[Path, str]:
+def js_runtime() -> dict:
+    try:
+        import deno
+
+        return {"js_runtimes": {"deno": {"path": deno.find_deno_bin()}}}
+    except (ImportError, FileNotFoundError):
+        return {}
+
+
+def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None, ear: bool = False) -> tuple[Path, str]:
     import yt_dlp
 
     done = 0.0
@@ -238,13 +247,10 @@ def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tup
             "external_downloader_args": {"ffmpeg_i": [
                 "-rw_timeout", str(SOCKET_TIMEOUT * 1_000_000), "-reconnect", "1", "-reconnect_streamed", "1",
                 "-reconnect_on_network_error", "1", "-reconnect_delay_max", "30"]},
-            "format": "bv*+ba/b", "format_sort": sorting(db.setting("source_res", 1080))}
-    try:
-        import deno
-
-        opts["js_runtimes"] = {"deno": {"path": deno.find_deno_bin()}}
-    except (ImportError, FileNotFoundError):
-        pass
+            "concurrent_fragment_downloads": 6, "format": "bv*+ba/b", "format_sort": sorting(db.setting("source_res", 1080))}
+    opts |= js_runtime()
+    if ear:  # один звук: для разведки длинной записи
+        opts |= {"format": "ba[abr>=60]/ba", "format_sort": ["+abr"]}
     if start is not None or end is not None:
         opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(start or 0, end or float("inf"))])
     try:
@@ -282,6 +288,21 @@ def _import(job: dict, ctx: jobs.Ctx) -> None:
     folder = src_dir(id)
     if s.get("url") and not s.get("file"):
         db.update("sources", id, status="downloading")
+        if s.get("lean") and s.get("cut_from") is None and s.get("cut_to") is None:
+            from . import scout
+
+            if scout.ear(folder) or scout.worth(s["url"]):
+                if not scout.ear(folder):
+                    (folder / "ear").mkdir(exist_ok=True)
+                    _, title = download(s["url"], folder / "ear", ctx, ear=True)
+                    if (folder / "ear" / "replay.json").exists():
+                        (folder / "ear" / "replay.json").replace(folder / "replay.json")
+                    db.update("sources", id, title=title)
+                    if job["params"].get("chat") and (msgs := download_chat(s["url"], folder, None, None)):
+                        save_chat(id, msgs)
+                        db.update("sources", id, chat=len(msgs))
+                jobs.add("scout", id, db.get("sources", id)["title"], transcribe=True)
+                return
         path, title = download(s["url"], folder, ctx, s.get("cut_from"), s.get("cut_to"))
         db.update("sources", id, file=path.name, title=title)
         if job["params"].get("chat"):
@@ -390,7 +411,7 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
         look_through(id, path, info["duration"], ctx, 0.85)
     if not db.update("sources", id, status="ready", duration=info["duration"], width=w, height=h, fps=info["fps"],
                      has_audio=bool(info["acodec"]), preview=prev.name,
-                     moments=find(id, info["duration"], *((12, 25, 60) if s.get("kind") == "film" else ()))):
+                     moments=s.get("found") or find(id, info["duration"], *((12, 25, 60) if s.get("kind") == "film" else ()))):
         shutil.rmtree(folder, ignore_errors=True)  # источник удалили, пока шёл разбор
         return
     if job["params"].get("transcribe") and info["acodec"]:
@@ -461,7 +482,11 @@ def transcribe_job(job: dict, ctx: jobs.Ctx) -> None:
     if not db.get("sources", id):
         return
     (src_dir(id) / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
-    db.update("sources", id, transcript="ready", moments=find(id, s["duration"], *((12, 25, 60) if s.get("kind") == "film" else ())))
+    if s.get("found"):  # моменты нашла разведка, меняем только текст: теперь он точный
+        out = [{**m, "text": " ".join(w["w"] for w in words if m["start"] <= w["s"] < m["end"])[:160]} for m in db.get("sources", id)["moments"]]
+    else:
+        out = find(id, s["duration"], *((12, 25, 60) if s.get("kind") == "film" else ()))
+    db.update("sources", id, transcript="ready", moments=out)
 
 
 # ---------- рендер ----------
@@ -728,7 +753,7 @@ def judge_job(job: dict, ctx: jobs.Ctx) -> None:
         return
     who = streamer_of(s)
     rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
-    found = by_meaning(s, who, rule, ctx) if s["duration"] >= LONG else s["moments"]
+    found = by_meaning(s, who, rule, ctx) if s["duration"] >= LONG and not s.get("map") else s["moments"]
     feel = sense(s, found, ctx)
     ctx.progress(0.3, "Нейросети оценивают моменты")
     out = brain.judge(found, words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,

@@ -103,7 +103,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created", "parent", "streamer", "live", "kind", "lang", "heard", "auto")
+            "url", "created", "parent", "streamer", "live", "kind", "lang", "heard", "auto", "full", "map")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -142,7 +142,7 @@ def url_source(body: dict = Body()):
     a, b = body.get("from"), body.get("to")
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
-    return tasks.from_url(url, cut_from=a, cut_to=b, want_text=bool(body.get("transcribe") or body.get("auto")), want_chat=bool(body.get("chat")), streamer=who,
+    return tasks.from_url(url, cut_from=a, cut_to=b, want_text=bool(body.get("transcribe") or body.get("auto")), want_chat=bool(body.get("chat")), streamer=who, lean=bool(body.get("lean")),
                           kind="film" if body.get("kind") == "film" else "stream", **known_lang(body.get("lang")), **({"auto": "on"} if body.get("auto") else {}))
 
 

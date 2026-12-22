@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import brain, config, db, desk, jobs, llm, media, notify, render, rules, tasks, transcribe
+from . import brain, config, db, desk, jobs, llm, media, notify, render, rules, scout, tasks, transcribe
 
 log = logging.getLogger("narezchik")
 DEFAULTS = {"count": 5, "template": None, "covers": True, "translate": None, "accounts": [], "privacy": "public", "times": ["12:00", "18:00"], "zone": ""}
@@ -160,7 +160,7 @@ def work(job: dict, ctx: jobs.Ctx) -> None:
 
 def after(job: dict) -> None:
     """Зовётся после каждой фоновой задачи."""
-    if job["kind"] in ("analyze", "download", "transcribe", "judge", "live", "film"):
+    if job["kind"] in ("analyze", "scout", "fetch", "download", "transcribe", "judge", "live", "film"):
         advance(job["ref"])
     elif job["kind"] == "render":
         c = db.get("clips", job["ref"])
@@ -182,7 +182,7 @@ def show(c: dict) -> None:
         notify.send(f"Ролик «{c['title']}» не собрался: {c.get('error')}")
         return
     s, m = db.get("sources", c["source_id"]) or {}, c.get("moment") or {}
-    rows = [c["title"], "", f"Из «{s.get('title', '')}», {media_time(c['start'])}" + (f", балл {m['score']}" if m.get("score") else "")]
+    rows = [c["title"], "", f"Из «{s.get('title', '')}», {media_time(scout.origin(s, c['start']))}" + (f", балл {m['score']}" if m.get("score") else "")]
     rows += [f"⚠ {w}" for w in warnings(c)]
     if c.get("description"):
         rows += ["", c["description"]]
@@ -278,7 +278,7 @@ def message(text: str) -> str:
     """Сообщение боту: ссылка запускает автопилот."""
     url = re.search(r"https?://\S+", text)
     if url:
-        s = tasks.from_url(url[0], auto="on")
+        s = tasks.from_url(url[0], auto="on", lean=True)
         return f"Взял в работу. Пришлю ролики, когда соберу. Одновременно в очереди задач: {sum(j['status'] in ('queued', 'running') for j in db.all('jobs'))}" if s else "Не вышло"
     wait = sum(c.get("auto") == "wait" for c in db.all("clips"))
     return f"Пришли ссылку на видео, и я сделаю из него ролики. Сейчас ждут твоего решения: {wait}"

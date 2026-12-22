@@ -30,7 +30,7 @@ async function route() {
 
 const langPick = (v, on) => h('select', { 'aria-label': 'Язык видео', onchange: e => on(e.target.value) }, [['default', 'Как у стримера или в настройках'], ...Object.entries(meta.langs), ['', 'Определить самому']].map(([k, t]) => h('option', { value: k, selected: k === v }, t)));
 // ---------- видео ----------
-const SRC = { uploading: 'Загружается', queued: 'В очереди', downloading: 'Скачивается', analyzing: 'Разбирается', live: 'Идёт запись эфира', archived: 'Запись удалена, ролики остались', error: 'Не получилось' };
+const SRC = { uploading: 'Загружается', queued: 'В очереди', downloading: 'Скачивается', listening: 'Слушаю запись целиком', fetching: 'Скачиваю сильные места', analyzing: 'Разбирается', live: 'Идёт запись эфира', archived: 'Запись удалена, ролики остались', error: 'Не получилось' };
 async function videosPage(root) {
   const grid = h('div', { class: 'grid' });
   const tr = h('input', { type: 'checkbox', checked: localStorage.tr !== '0', onchange: () => { localStorage.tr = tr.checked ? '1' : '0'; } });
@@ -39,6 +39,7 @@ async function videosPage(root) {
   who.onchange = () => { localStorage.who = who.value; };
   const kind = h('select', { 'aria-label': 'Что за видео' }, h('option', { value: 'stream' }, 'Стрим, ролик, подкаст'), h('option', { value: 'film' }, 'Фильм или сериал'));
   const auto = h('input', { type: 'checkbox', checked: localStorage.auto === '1', onchange: () => { localStorage.auto = auto.checked ? '1' : '0'; } });
+  const lean = h('input', { type: 'checkbox', checked: localStorage.lean !== '0', onchange: () => { localStorage.lean = lean.checked ? '1' : '0'; } });
   const lang = langPick(localStorage.lang ?? 'default', v => { localStorage.lang = v; });
   const from = h('input', { class: 'tc', placeholder: '0:00', 'aria-label': 'Скачать с' }), to = h('input', { class: 'tc', placeholder: 'конец', 'aria-label': 'Скачать до' });
   const ch = h('input', { type: 'checkbox', checked: localStorage.ch === '1', onchange: () => { localStorage.ch = ch.checked ? '1' : '0'; } });
@@ -61,11 +62,12 @@ async function videosPage(root) {
       h('label', { class: 'field' }, h('span', {}, 'На каком языке говорят'), lang),
       people.length ? h('label', { class: 'field' }, h('span', {}, 'Стример'), who) : h('p', { class: 'mute' }, h('a', { href: '#/streamers' }, 'Заведи карточку стримера'), ', чтобы не обводить вебку в каждом ролике.'),
       h('label', { class: 'check' }, auto, h('span', {}, 'Автопилот: программа сама сделает ролики', h('small', {}, 'Найдёт моменты, оформит, соберёт и спросит, выкладывать ли. ', h('a', { href: '#/settings' }, 'Настроить')))),
+      h('label', { class: 'check' }, lean, h('span', {}, 'Длинный стрим: скачать только сильные места', h('small', {}, 'От 40 минут. Сначала послушаю всю запись, потом скачаю в хорошем качестве лишь нужные куски: это в разы быстрее и легче для диска'))),
       h('label', { class: 'check' }, tr, 'Сразу распознать речь для субтитров'),
       h('label', { class: 'check' }, ch, h('span', {}, 'Скачать и чат: по реакциям моменты находятся точнее', h('small', {}, meta.twitch_tool ? 'YouTube и Twitch' : 'YouTube. Для Twitch положи TwitchDownloaderCLI в папку data/bin или добавь файл чата вручную'))), prog)), grid);
   const go = act(async () => {
     const t = i => { if (!i.value.trim()) return null; const v = parseTime(i.value); if (v === null) throw new Error('Время пишется так: 1:23:45'); return v; };
-    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value, kind: kind.value, lang: lang.value, auto: auto.checked });
+    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value, kind: kind.value, lang: lang.value, auto: auto.checked, lean: lean.checked });
     url.value = from.value = to.value = ''; jobsNow(); await draw();
   });
   async function draw() {
@@ -74,7 +76,7 @@ async function videosPage(root) {
       const ready = s.status === 'ready';
       return h('article', { class: 'card' }, h(ready ? 'a' : 'div', { class: 'pic', href: ready ? `#/video/${s.id}` : null }, ready ? h('img', { src: `/media/poster/${s.id}`, alt: '', loading: 'lazy' }) : h('span', {}, SRC[s.status])),
         h('div', { class: 'cap' }, h(ready ? 'a' : 'b', { class: 'name', href: ready ? `#/video/${s.id}` : null }, s.title),
-          h('span', { class: 'mute' }, ready ? `${time(s.duration)}, ${s.parent ? 'склейка' : s.clips ? plural(s.clips, 'ролик', 'ролика', 'роликов') : 'ещё не нарезано'}` : ''), s.error && h('span', { class: 'err' }, s.error),
+          h('span', { class: 'mute' }, ready ? `${time(s.duration)}${s.full ? ` из ${time(s.full)}` : ''}, ${s.parent ? 'склейка' : s.clips ? plural(s.clips, 'ролик', 'ролика', 'роликов') : 'ещё не нарезано'}` : ''), s.error && h('span', { class: 'err' }, s.error),
           { on: h('span', { class: 'st queued' }, 'автопилот работает'), making: h('span', { class: 'st queued' }, 'автопилот делает ролики'), failed: h('span', { class: 'st error' }, 'автопилот остановился') }[s.auto],
           ready && !s.parent && !s.clips && !['on', 'making'].includes(s.auto) && h('button', { onclick: act(async () => { await api('POST', `/api/sources/${s.id}/auto`); jobsNow(); await draw(); toast('Автопилот взялся за видео'); }) }, 'Отдать автопилоту'),
           s.status === 'live' && h('button', { class: 'main', onclick: act(async () => { await api('POST', `/api/sources/${s.id}/stop`); toast('Останавливаю. Записанное сейчас разберу на моменты'); }) }, 'Остановить и нарезать'),

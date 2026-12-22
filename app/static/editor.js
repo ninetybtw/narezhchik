@@ -34,7 +34,7 @@ export async function editor(root, id, meta, clipId) {
   const right = h('section', { class: 'right' }, el.bar, el.tabs, el.panel);
 
   fill(root, video,
-    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration)), !src.story && h('label', { class: 'who' }, 'Это ', h('select', { onchange: act(async e => { const film = e.target.value === 'film'; const x = await api('PATCH', `/api/sources/${id}`, { kind: e.target.value }); src.kind = x.kind; if (x.status !== 'ready') { toast('Ищу сцены, это видно в задачах'); dispatchEvent(new Event('jobs')); location.hash = '#/'; } else { toast(film ? 'Моменты теперь по сценам и репликам' : 'Моменты теперь как для стрима'); await reload(); } }) }, [['stream', 'стрим'], ['film', 'фильм, сериал']].map(([k, t]) => h('option', { value: k, selected: k === (src.kind || 'stream') }, t)))),
+    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute', title: src.map ? 'Здесь собраны только сильные места длинной записи' : null }, time(src.duration) + (src.full ? `, сильные места из ${time(src.full)}` : '')), !src.story && h('label', { class: 'who' }, 'Это ', h('select', { onchange: act(async e => { const film = e.target.value === 'film'; const x = await api('PATCH', `/api/sources/${id}`, { kind: e.target.value }); src.kind = x.kind; if (x.status !== 'ready') { toast('Ищу сцены, это видно в задачах'); dispatchEvent(new Event('jobs')); location.hash = '#/'; } else { toast(film ? 'Моменты теперь по сценам и репликам' : 'Моменты теперь как для стрима'); await reload(); } }) }, [['stream', 'стрим'], ['film', 'фильм, сериал']].map(([k, t]) => h('option', { value: k, selected: k === (src.kind || 'stream') }, t)))),
       !src.story && h('label', { class: 'who' }, 'Язык ', h('select', { onchange: act(async e => {
         const x = await api('PATCH', `/api/sources/${id}`, { lang: e.target.value }); src.lang = x.lang; src.heard = x.heard;
         if (src.transcript === 'ready' && confirm('Распознать речь заново на этом языке? Правки субтитров в роликах останутся.')) { await api('POST', `/api/sources/${id}/transcribe`); src.transcript = 'running'; dispatchEvent(new Event('jobs')); }
@@ -250,7 +250,7 @@ export async function editor(root, id, meta, clipId) {
       h('div', { class: 'items', id: 'moments' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
         h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
         h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`), m.why?.length ? h('span', { class: 'why' }, m.why.join(', ')) : null,
-          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.taste && h('small', {}, m.taste > 0 ? `Похожие у тебя заходили: +${m.taste}` : `Похожие заходили хуже: ${m.taste}`), m.split && h('small', { class: 'warnt full' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
+          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), src.map && h('small', { class: 'mute' }, `в записи ${inRecord(m.start)}`), m.hint && !m.reason && h('small', {}, m.hint), m.see && h('small', {}, `На экране: ${m.see}`), m.taste && h('small', {}, m.taste > 0 ? `Похожие у тебя заходили: +${m.taste}` : `Похожие заходили хуже: ${m.taste}`), m.split && h('small', { class: 'warnt full' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
         h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100${m.by ? `, оценил ${m.by}` : ''}`, style: `--v:${m.score}%` }),
         h('select', { class: 'drop-why', 'aria-label': 'Отбросить момент', title: 'Отбросить (X)', onchange: act(async e => { await dropMoment(m, e.target.value); }) }, h('option', { value: '' }, '✕'), Object.entries(meta.reasons).map(([k, t]) => h('option', { value: k }, t)))))),
       src.moments.length ? h('p', { class: 'mute keys' }, 'Клавиши: стрелки — выбрать, пробел — смотреть, A — взять или снять, X — отбросить') : null,
@@ -310,6 +310,7 @@ export async function editor(root, id, meta, clipId) {
     fill(el.tabs, ...Object.entries(TABS).map(([k, n]) => h('button', { role: 'tab', 'aria-selected': String(k === tab), onclick: () => { tab = k; tabs(); } }, n)));
     panel();
   }
+  const inRecord = t => { const g = (src.map || []).find(g => t >= g.t0 && t <= g.t1); return g ? time(g.start + t - g.t0) : ''; }; // где это в настоящей записи
   const S = () => clip.settings;
   const range = (label, o, k, min, max, step, fmt, then) => {
     const out = h('output', {}, fmt(o[k]));
