@@ -241,7 +241,7 @@ async function settingsPage(root) {
   const link = (t, u) => h('a', { href: u, target: '_blank', rel: 'noopener' }, t);
   const keyForm = fields => {
     const ins = fields.map(([k, t]) => [k, h('input', { type: 'password', autocomplete: 'off', placeholder: meta.keys[k] ? 'сохранён' : '', 'aria-label': t }), t]);
-    return h('div', { class: 'keys' }, ins.map(([, i, t]) => h('label', { class: 'field' }, h('span', {}, t), i)), h('button', { onclick: act(async () => { meta = await api('POST', '/api/settings', Object.fromEntries(ins.map(([k, i]) => [k, i.value]))); toast('Ключи сохранены'); await draw(); }) }, 'Сохранить ключи'));
+    return h('div', { class: 'keys' }, ins.map(([, i, t]) => h('label', { class: 'field' }, h('span', {}, t), i)), h('button', { onclick: act(async () => { meta = await api('POST', '/api/settings', Object.fromEntries(ins.map(([k, i]) => [k, i.value]))); toast(ins.length > 1 ? 'Ключи сохранены' : 'Ключ сохранён'); await draw(); }) }, ins.length > 1 ? 'Сохранить ключи' : 'Сохранить ключ'));
   };
   const copy = t => h('code', { title: 'Нажми, чтобы скопировать', onclick: act(async () => { await navigator.clipboard.writeText(t); toast('Скопировано'); }) }, t);
   async function draw() {

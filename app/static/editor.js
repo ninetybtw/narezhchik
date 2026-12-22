@@ -239,7 +239,7 @@ export async function editor(root, id, meta, clipId) {
       h('div', { class: 'items', id: 'moments' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
         h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
         h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`), m.why?.length ? h('span', { class: 'why' }, m.why.join(', ')) : null,
-          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.split && h('small', { class: 'warnt' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
+          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.split && h('small', { class: 'warnt full' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
         h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100${m.by ? `, оценил ${m.by}` : ''}`, style: `--v:${m.score}%` }),
         h('select', { class: 'drop-why', 'aria-label': 'Отбросить момент', title: 'Отбросить (X)', onchange: act(async e => { await dropMoment(m, e.target.value); }) }, h('option', { value: '' }, '✕'), Object.entries(meta.reasons).map(([k, t]) => h('option', { value: k }, t)))))),
       src.moments.length ? h('p', { class: 'mute keys' }, 'Клавиши: стрелки — выбрать, пробел — смотреть, A — взять или снять, X — отбросить') : null,
@@ -265,7 +265,7 @@ export async function editor(root, id, meta, clipId) {
       !src.story && h('button', { class: 'quiet', onclick: () => { src.showMoments = true; picked = new Set(); list(); } }, 'Добавить моменты')];
   }
   async function create(moments) {
-    const base = clip ? { settings: clip.settings } : templates.length ? { settings: templates.at(-1).settings } : {};
+    const base = clip ? { settings: clip.settings } : templates.length && src.kind !== 'film' ? { settings: templates.at(-1).settings } : {}; // оформление стримов фильму не подходит
     const made = await api('POST', `/api/sources/${id}/clips`, { moments: moments.map(m => ({ start: m.start, end: m.end, card: m.card, was: m.start0 })), ...base, vary });
     src.clips.push(...made); src.showMoments = false;
     await open(src.clips.find(c => c.id === made[0].id));
