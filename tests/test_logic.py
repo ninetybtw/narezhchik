@@ -98,3 +98,21 @@ def test_audio_parts_cover_everything(samples):
     assert len(parts) == 2 and parts[0][0] == 0
     assert abs(parts[1][0] - len(parts[0][1]) / transcribe.RATE) < 1e-6
     assert abs(sum(len(p) for _, p in parts) / transcribe.RATE - 30) < 0.2
+
+
+def test_bundled_ffmpeg_is_visible_to_ytdlp(monkeypatch, tmp_path):
+    """Системного ffmpeg нет, а скачивание куска по ссылке всё равно должно его найти."""
+    import shutil
+
+    from yt_dlp.downloader.external import FFmpegFD
+
+    from app import config
+    monkeypatch.setattr(config, "DATA", tmp_path / "plain")  # двоеточие в PATH — разделитель
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("NAREZCHIK_FFMPEG", raising=False)
+    config.ffmpeg.cache_clear()
+    try:
+        assert shutil.which("ffmpeg") is None
+        assert config.ffmpeg().startswith(str(config.DATA)) and FFmpegFD.available()
+    finally:
+        config.ffmpeg.cache_clear()

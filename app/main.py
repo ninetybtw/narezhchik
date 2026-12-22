@@ -27,6 +27,7 @@ async def lifespan(_):
     if config.HOST not in LOCAL and not config.PASSWORD:
         raise RuntimeError("Чтобы открыть программу в сеть, задай пароль в NAREZCHIK_PASSWORD")
     db.connect()
+    config.ffmpeg()  # до фоновых потоков: может поменять PATH
     jobs.start(tasks.scheduler)
     yield
 
