@@ -659,6 +659,33 @@ def _judge_error(job, text, cancelled):
     db.update("sources", job["ref"], judging=False, judge_error=None if cancelled else text)
 
 
+LONG = 600  # с какой длины запись читаем целиком: в коротком ролике всё и так на виду
+
+
+def by_meaning(s: dict, who: dict, rule: str, ctx: jobs.Ctx) -> list[dict]:
+    """К моментам, найденным на слух, добавляет найденные по смыслу: на спокойном стриме сильное место не громкое."""
+    ctx.progress(0.01, "Читаю весь стрим")
+    loud, msgs = loudness_of(s["id"]), chat_of(s["id"])
+    talk = chat.heat(msgs, loud, media.HOP, s["duration"], who.get("ignore_chat") or ())[0] if msgs else None
+    try:
+        got = brain.scan(words_of(s["id"]), s["duration"], who.get("name") or s["title"], s.get("kind") or "stream", lang_of(s), rule, loud, media.HOP, talk,
+                         lambda p: ctx.progress(0.01 + 0.1 * p, "Читаю весь стрим"))
+    except brain.BrainError as e:
+        jobs.log.warning("Поиск по смыслу: %s", e)
+        return s["moments"]
+    out = [dict(m) for m in s["moments"]]
+    words = words_of(s["id"])
+    for g in got[:20]:
+        same = next((m for m in out if min(m["end"], g["end"]) - max(m["start"], g["start"]) > 0.5 * min(m["end"] - m["start"], g["end"] - g["start"])), None)
+        if same:  # нашли оба способа: верный признак
+            same.update(hint=g["hint"], local=max(same.get("local", same["score"]), g["score"]), why=[*(same.get("why") or []), "по смыслу"])
+        else:
+            a, b = int(g["start"] / media.HOP), int(g["end"] / media.HOP)
+            peak = g["start"] + (int(loud[a:b].argmax()) * media.HOP if len(loud[a:b]) else (g["end"] - g["start"]) / 2)
+            out.append({**g, "local": g["score"], "peak": round(peak, 1), "why": ["по смыслу"], "text": " ".join(w["w"] for w in words if g["start"] <= w["s"] < g["end"])[:160]})
+    return out
+
+
 def sense(s: dict, moments: list[dict], ctx: jobs.Ctx | None = None) -> list[dict]:
     """Глаза и уши: для каждого момента лист кадров, события звука, интонация, пересмотры."""
     path, words, loud = src_file(s), [w for w in words_of(s["id"]) if not w.get("x")], loudness_of(s["id"])
@@ -699,11 +726,12 @@ def judge_job(job: dict, ctx: jobs.Ctx) -> None:
     s = db.get("sources", job["ref"])
     if not s:
         return
-    feel = sense(s, s["moments"], ctx)
-    ctx.progress(0.3, "Нейросети оценивают моменты")
     who = streamer_of(s)
     rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
-    out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
+    found = by_meaning(s, who, rule, ctx) if s["duration"] >= LONG else s["moments"]
+    feel = sense(s, found, ctx)
+    ctx.progress(0.3, "Нейросети оценивают моменты")
+    out = brain.judge(found, words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
                       lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream", lang_of(s), learn.taste())
     db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
 

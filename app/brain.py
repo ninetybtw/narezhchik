@@ -18,6 +18,7 @@ maybe = lambda t: {"type": [t["type"], "null"]}  # noqa: E731
 arr = lambda t: {"type": "array", "items": t}  # noqa: E731
 
 SCHEMAS = {
+    "poisk": obj(moments=arr(obj(start=N, end=N, score=I, why=S))),
     "otbor": obj(results=arr(obj(id=S, start=N, end=N, hook=I, clear=I, emotion=I, payoff=I, quote=I, needs_eyes=B, see=S,
                                  add={"type": "string", "enum": ["context", "pair", "none"]}, add_text=S, pair_with=S, reject=S, reason=S))),
     "istoriya": obj(story={"anyOf": [obj(
@@ -57,7 +58,63 @@ def candidate(i: int, m: dict, words: list[dict], chat: list[dict]) -> dict:
     a, b = max(0, m["start"] - 8), m["end"] + 8  # запас, чтобы было куда двигать границы
     return {"id": f"m{i}", "start": m["start"], "end": m["end"], "words": [[w["w"], w["s"], w["e"]] for w in _between(words, a, b)],
             "before": " ".join(w["w"] for w in _between(words, a - 60, a)),
+            **({"hint": m["hint"]} if m.get("hint") else {}),
             "chat": [[c["t"], c["text"]] for c in chat if m["start"] - 5 <= c["t"] <= m["end"] + 10][:60], "local_score": m.get("local", m["score"])}
+
+
+PIECE, LAP = 1500, 60  # читаем кусками по 25 минут с нахлёстом, чтобы не разрезать момент
+
+
+def lines(words: list[dict], loud=None, hop: float = 0.1, chat=None) -> list[list]:
+    """Расшифровка строками [секунда, текст]: так в разы короче, чем слова с таймкодами."""
+    out: list[list] = []
+    end = -9.0
+    for w in words:
+        if w.get("x"):
+            continue
+        if not out or w["s"] - end > 1.2 or len(out[-1][1]) > 110 or out[-1][1].endswith((".", "!", "?", "…")) and len(out[-1][1]) > 50:
+            out.append([round(w["s"]), w["w"]])
+        else:
+            out[-1][1] += " " + w["w"]
+        end = w["e"]
+    if loud is not None and len(loud):
+        import numpy as np
+
+        high = np.percentile(loud, 98.5)
+        for a, b in zip(out, [*out[1:], [out[-1][0] + 5]] if out else []):
+            i, j = int(a[0] / hop), max(int(a[0] / hop) + 1, int(b[0] / hop))
+            a[1] = ("!" if loud[i:j].max(initial=-99) > high else "") + ("+" if chat is not None and chat[i:j].max(initial=0) > .5 else "") + a[1]
+    return out
+
+
+def scan(words, duration: float, title: str, kind: str = "stream", lang: str = "ru", rules: str = "", loud=None, hop: float = 0.1, chat=None, on_progress=None) -> list[dict]:
+    """Читает всю расшифровку и предлагает моменты по смыслу. Один сбойный кусок остальным не мешает."""
+    rows = lines(words, loud, hop, chat)
+    parts = [[r for r in rows if a <= r[0] < a + PIECE + LAP] for a in range(0, max(1, int(duration)), PIECE)]
+    parts = [p for p in parts if sum(len(r[1]) for r in p) > 200]
+    first, fails, done = next(iter(llm.line("poisk")), None), [], [0]
+
+    def one(p):
+        try:
+            got = ask("poisk", {"streamer": title, "kind": kind, "lang": lang, "rules": rules, "lines": p}, first=first)[0].get("moments") or []
+        except BrainError as e:
+            fails.append(e)
+            got = []
+        done[0] += 1
+        if on_progress:
+            on_progress(done[0] / len(parts))
+        lo, hi = p[0][0] - 2, p[-1][0] + 15
+        return [m for m in got if lo <= m["start"] < m["end"] <= hi and m["end"] - m["start"] >= 6]
+    with ThreadPoolExecutor(3) as pool:
+        found = [m for ms in pool.map(one, parts) for m in ms]
+    if parts and len(fails) == len(parts):
+        raise fails[0]
+    out: list[dict] = []
+    for m in sorted(found, key=lambda m: -m["score"]):
+        a, b = max(0.0, float(m["start"])), min(float(duration), float(m["end"]), float(m["start"]) + 75)
+        if all(min(b, o["end"]) - max(a, o["start"]) < 0.4 * min(b - a, o["end"] - o["start"]) for o in out):
+            out.append({"start": round(a, 2), "end": round(b, 2), "score": max(0, min(100, int(m["score"]))), "hint": str(m["why"])[:300]})
+    return out
 
 
 def score(r: dict) -> int:

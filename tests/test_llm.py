@@ -236,3 +236,55 @@ def test_settings_api(api, net):  # noqa: F811
     assert "видит" in ok(api.post("/api/ai/gpt/test"))["text"]
     db.set_setting("openai_key", "")
     assert api.post("/api/ai/gpt/test").status_code == 400
+
+
+# ---------- поиск по смыслу ----------
+def test_scan_reads_everything_and_merges(net):
+    words = [{"s": i * 2.0, "e": i * 2.0 + 1, "w": f"слово{i}" + ("." if i % 9 == 8 else "")} for i in range(2400)]  # 80 минут речи
+    seen = []
+
+    def f(b):
+        d = json.loads(b["input"][1]["content"][-1]["text"])
+        seen.append((d["lines"][0][0], d["lines"][-1][0]))
+        a = d["lines"][0][0]
+        return {"moments": [{"start": a + 100, "end": a + 130, "score": 70 + len(seen), "why": "спор"}, {"start": a + 5, "end": a + 900, "score": 40, "why": "длинно"}, {"start": 1e6, "end": 1e6 + 9, "score": 99, "why": "мимо"}]}
+    net.plan["gpt"] = net.plan["grok"] = f
+    out = brain.scan(words, 4800, "С")
+    assert len(seen) == 4 and sorted(seen)[0][0] == 0 and 1500 <= sorted(seen)[1][0] < 1530 and max(b for _, b in seen) > 4780
+    assert len({p for p, _ in net.calls}) == 1  # одним взглядом на весь стрим
+    assert [m["score"] for m in out[:4]] == [74, 73, 72, 71] and all(m["end"] - m["start"] <= 75 for m in out) and all(m["start"] < 4800 for m in out)
+    size = sum(len(json.dumps(b["input"], ensure_ascii=False)) for _, b in net.calls)
+    assert size < 60 * 2400  # расшифровка уходит строками, а не словами с таймкодами
+
+
+def test_scan_survives_one_bad_part(net):
+    words = [{"s": float(i), "e": i + .5, "w": "слово"} for i in range(3000)]
+
+    def f(b):
+        first = json.loads(b["input"][1]["content"][-1]["text"])["lines"][0][0] == 0
+        return httpx.Response(400, json=ERR(None, "x")) if first else {"moments": [{"start": 1600, "end": 1620, "score": 60, "why": "а"}]}
+    net.plan["gpt"] = net.plan["grok"] = f
+    assert [m["start"] for m in brain.scan(words, 3000, "С")] == [1600]
+    net.plan["gpt"] = net.plan["grok"] = httpx.Response(400, json=ERR(None, "x"))
+    with pytest.raises(llm.AIError):
+        brain.scan(words, 3000, "С")
+
+
+def test_loud_and_chat_marks():
+    import numpy as np
+    w = [{"s": 1, "e": 2, "w": "тихо."}, {"s": 10, "e": 11, "w": "орёт"}]
+    loud, talk = np.full(200, -40.0), np.zeros(200)
+    loud[100:102], talk[100:110] = -5, 1
+    assert brain.lines(w, loud, .1, talk) == [[1, "тихо."], [10, "!+орёт"]] and brain.lines([]) == []
+
+
+def test_long_stream_gets_moments_by_meaning(api, monkeypatch, data):  # noqa: F811
+    from app import jobs, tasks
+    s = db.insert("sources", {"title": "x", "status": "ready", "duration": 1200, "transcript": "ready", "moments": [{"start": 100, "end": 130, "score": 80, "peak": 110, "text": "", "why": ["чат"]}]})
+    tasks.src_dir(s["id"]).mkdir(parents=True)
+    (tasks.src_dir(s["id"]) / "words.json").write_text(json.dumps([{"s": float(i), "e": i + .5, "w": "а"} for i in range(1200)]))
+    monkeypatch.setattr(brain, "scan", lambda *a, **k: [{"start": 105, "end": 128, "score": 90, "hint": "спор"}, {"start": 700, "end": 730, "score": 65, "hint": "признание"}])
+    out = tasks.by_meaning(s, {}, "", jobs.Ctx("j"))
+    assert [(m["start"], m["local"], m["why"]) for m in out] == [(100, 90, ["чат", "по смыслу"]), (700, 65, ["по смыслу"])] and out[1]["hint"] == "признание" and out[1]["text"]
+    monkeypatch.setattr(brain, "scan", lambda *a, **k: (_ for _ in ()).throw(llm.AIError("нет")))
+    assert tasks.by_meaning(s, {}, "", jobs.Ctx("j")) == s["moments"]

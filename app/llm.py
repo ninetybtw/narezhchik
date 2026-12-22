@@ -31,7 +31,7 @@ PROVIDERS = {
 BLIND = {"grok-4.3"}  # картинки не принимает
 HEARS = {"gpt-6.3-astra"}  # принимает звук
 AUDIO_PER_MIN = 1200  # токенов за минуту звука
-TASKS = {"otbor": "Оценка моментов", "istoriya": "Поиск истории", "sut": "Надписи и описания", "perevod": "Перевод", "kartochka": "Условия заказчиков"}
+TASKS = {"poisk": "Поиск моментов по смыслу", "otbor": "Оценка моментов", "istoriya": "Поиск истории", "sut": "Надписи и описания", "perevod": "Перевод", "kartochka": "Условия заказчиков"}
 MODES = {"balance": "Делить нагрузку", "council": "Два мнения", "thrift": "Экономно"}
 
 _lock = threading.Lock()
