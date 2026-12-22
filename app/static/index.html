@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Нарезчик</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2300a651'/%3E%3Cpath d='M11 6h10v20H11z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="#/">Нарезчик</a>
+  <nav id="nav">
+    <a href="#/">Видео</a>
+    <a href="#/banners">Баннеры</a>
+    <a href="#/publish">Публикация</a>
+    <a href="#/settings">Настройки</a>
+  </nav>
+  <button id="jobs-btn" class="jobs-btn" hidden aria-expanded="false" aria-controls="jobs"></button>
+</header>
+<aside id="jobs" class="jobs" hidden aria-label="Задачи"></aside>
+<main id="main"></main>
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
