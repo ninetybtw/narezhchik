@@ -59,6 +59,7 @@ async function videosPage(root) {
       return h('article', { class: 'card' }, h(ready ? 'a' : 'div', { class: 'pic', href: ready ? `#/video/${s.id}` : null }, ready ? h('img', { src: `/media/poster/${s.id}`, alt: '', loading: 'lazy' }) : h('span', {}, SRC[s.status])),
         h('div', { class: 'cap' }, h(ready ? 'a' : 'b', { class: 'name', href: ready ? `#/video/${s.id}` : null }, s.title),
           h('span', { class: 'mute' }, ready ? `${time(s.duration)}, ${s.clips ? plural(s.clips, 'ролик', 'ролика', 'роликов') : 'ещё не нарезано'}` : ''), s.error && h('span', { class: 'err' }, s.error),
+          s.status === 'error' && h('button', { onclick: act(async () => { await api('POST', `/api/sources/${s.id}/retry`); jobsNow(); await draw(); }) }, 'Повторить'),
           h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить «${s.title}» и все его ролики? Файлы сотрутся с диска.`)) { await api('DELETE', `/api/sources/${s.id}`); await draw(); } }) }, 'Удалить')));
     }) : [h('p', { class: 'mute wide' }, 'Здесь появятся загруженные видео. Из каждого Нарезчик достанет яркие моменты и соберёт вертикальные ролики.')]));
   }

@@ -100,7 +100,7 @@ def sources():
 @app.put("/api/sources/upload")
 async def upload_source(req: Request, name: str, transcribe: bool = False):
     title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
-    s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}"})
+    s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe})
     folder = tasks.src_dir(s["id"])
     folder.mkdir(parents=True)
     try:
@@ -122,10 +122,22 @@ def url_source(body: dict = Body()):
     a, b = body.get("from"), body.get("to")
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
-    s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b})
+    s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
+                              "want_text": bool(body.get("transcribe"))})
     tasks.src_dir(s["id"]).mkdir(parents=True)
     jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")))
     return s
+
+
+@app.post("/api/sources/{id}/retry")
+def retry_source(id: str):
+    """Повторяет неудавшийся импорт. Недокачанный файл остаётся в папке, и загрузка идёт с того же места."""
+    s = need("sources", id)
+    if not db.claim("sources", id, "error", "queued"):
+        raise HTTPException(409, "Это видео уже обрабатывается")
+    db.update("sources", id, error=None)
+    kind = "analyze" if s.get("file") else "download"
+    jobs.add(kind, id, s["title"], transcribe=bool(s.get("want_text")))
 
 
 @app.get("/api/sources/{id}")

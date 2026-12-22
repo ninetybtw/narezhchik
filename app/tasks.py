@@ -11,6 +11,10 @@ from . import captions, config, db, jobs, media, render, transcribe
 from .publish import PLATFORMS
 
 MISSED_AFTER = 2 * 3600
+SOCKET_TIMEOUT = 30  # сколько ждать молчащий сервер видео
+RETRIES = 20
+NETWORK = re.compile(r"timed out|timeout|connection|getaddrinfo|resolve|10054|10060|reset by peer|incomplete|"
+                     r"unreachable|more expected", re.I)
 
 
 # ---------- файлы ----------
@@ -58,15 +62,35 @@ def _src_error(job, text, cancelled):
 def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tuple[Path, str]:
     import yt_dlp
 
+    done = 0.0
+
     def hook(d):
+        nonlocal done
         if ctx.cancelled():
             raise media.Cancelled()
         total = d.get("total_bytes") or d.get("total_bytes_estimate")
         if total:
-            ctx.progress(min(0.99, d.get("downloaded_bytes", 0) / total), "Скачиваю видео")
+            done = min(0.99, d.get("downloaded_bytes", 0) / total)
+            ctx.progress(done, "Скачиваю видео")
+
+    def pause(n):
+        """Вызывается перед каждым повтором: ждём всё дольше, но не больше 30 секунд."""
+        if ctx.cancelled():
+            raise media.Cancelled()
+        ctx.progress(done, "Связь прервалась, продолжаю с того же места")
+        return min(2 ** n, 30)
+
+    ctx.progress(0, "Скачиваю видео")
 
     opts = {"outtmpl": str(folder / "source.%(ext)s"), "noplaylist": True, "quiet": True, "no_warnings": True,
             "noprogress": True, "progress_hooks": [hook], "merge_output_format": "mp4", "ffmpeg_location": config.ffmpeg(),
+            # из кода yt-dlp по умолчанию не повторяет вообще: одна заминка сети — и загрузка падает
+            "socket_timeout": SOCKET_TIMEOUT, "retries": RETRIES, "fragment_retries": RETRIES, "extractor_retries": 5,
+            "retry_sleep_functions": {"http": pause, "fragment": pause},
+            # куски качает сам ffmpeg, у него свои настройки повторов
+            "external_downloader_args": {"ffmpeg_i": [
+                "-rw_timeout", str(SOCKET_TIMEOUT * 1_000_000), "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_on_network_error", "1", "-reconnect_delay_max", "30"]},
             "format": "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"}
     try:
         import deno
@@ -81,12 +105,19 @@ def download(url: str, folder: Path, ctx: jobs.Ctx, start=None, end=None) -> tup
             info = y.extract_info(url)
     except yt_dlp.utils.DownloadError as e:
         text = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).removeprefix("ERROR: ")
+        if "not a bot" in text:
+            raise media.MediaError("YouTube просит подтвердить, что ты не робот. Обычно так бывает из-за VPN или многих "
+                                   "загрузок подряд. Подожди или смени сеть и нажми «Повторить»") from e
+        if NETWORK.search(text):
+            raise media.MediaError("Сервер видео не отвечает, связь обрывается. Нажми «Повторить». Если не поможет, смени "
+                                   f"сеть или скачай видео сам и перетащи файл сюда. ({text[:160]})") from e
         raise media.MediaError(f"Не удалось скачать: {text[:400]}") from e
     files = [p for p in folder.glob("source.*") if p.suffix not in (".part", ".ytdl")]
     if not files:
         raise media.MediaError("По ссылке не нашлось видео")
     best = max(files, key=lambda p: p.stat().st_size)
     if best.stat().st_size < 2000:
+        best.unlink()  # иначе при повторе yt-dlp решит, что всё уже скачано
         raise media.MediaError("Этот сайт не отдаёт видео по частям. Скачай его целиком, без времени начала и конца")
     return best, info.get("title") or url
 
