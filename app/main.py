@@ -5,6 +5,7 @@ import random
 import re
 import secrets
 import shutil
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +15,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import banners, brain, brand, captions, chat, config, db, desk, faces, film, fon, jobs, live, llm, media, music, notify, overlays, profanity, render, rules, senses, story, tasks, transcribe
+from . import banners, brain, brand, captions, chat, config, covers, db, desk, faces, film, fon, jobs, learn, live, llm, media, music, notify, overlays, pilot, profanity, render, rules, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
@@ -23,13 +24,21 @@ SECRET_KEYS = ("google_client_id", "google_client_secret", "tiktok_client_key", 
 _oauth: dict[str, dict] = {}
 
 
+def slow() -> None:
+    tasks.slow_tick()
+    pilot.nudge()
+
+
 @asynccontextmanager
 async def lifespan(_):
     if config.HOST not in LOCAL and not config.PASSWORD:
         raise RuntimeError("Чтобы открыть программу в сеть, задай пароль в NAREZCHIK_PASSWORD")
     db.connect()
     config.ffmpeg()  # до фоновых потоков: может поменять PATH
-    jobs.start(tasks.scheduler, tasks.slow_tick)
+    if pilot.after not in jobs.hooks:
+        jobs.hooks.append(pilot.after)
+    if jobs.start(tasks.scheduler, slow):
+        threading.Thread(target=notify.listen, args=(pilot.button, pilot.message), daemon=True).start()
     yield
 
 
@@ -93,7 +102,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created", "parent", "streamer", "live", "kind", "lang", "heard")
+            "url", "created", "parent", "streamer", "live", "kind", "lang", "heard", "auto")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -101,10 +110,10 @@ def sources():
 
 
 @app.put("/api/sources/upload")
-async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = "", kind: str = "stream", lang: str = "default"):
+async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = "", kind: str = "stream", lang: str = "default", auto: bool = False):
     title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
     s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe,
-                              "streamer": known_streamer(streamer), "kind": "film" if kind == "film" else "stream", **known_lang(lang)})
+                              "streamer": known_streamer(streamer), "kind": "film" if kind == "film" else "stream", **known_lang(lang), **({"auto": "on"} if auto else {})})
     folder = tasks.src_dir(s["id"])
     folder.mkdir(parents=True)
     try:
@@ -128,17 +137,12 @@ def url_source(body: dict = Body()):
         if any(s["status"] == "live" and s.get("url") == url for s in db.all("sources")):
             raise HTTPException(409, "Этот эфир уже записывается")
         name = (db.get("streamers", who) or {}).get("name") if who else live.twitch_login(url)
-        return tasks.start_live(url, f"{name or url}, эфир {time.strftime('%d.%m %H:%M')}", who, bool(body.get("transcribe")), known_lang(body.get("lang")))
+        return tasks.start_live(url, f"{name or url}, эфир {time.strftime('%d.%m %H:%M')}", who, bool(body.get("transcribe")), {**known_lang(body.get("lang")), **({"auto": "on"} if body.get("auto") else {})})
     a, b = body.get("from"), body.get("to")
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
-    s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
-                              "want_text": bool(body.get("transcribe")),
-                              "want_chat": bool(body.get("chat")), "streamer": who,
-                              "kind": "film" if body.get("kind") == "film" else "stream", **known_lang(body.get("lang"))})
-    tasks.src_dir(s["id"]).mkdir(parents=True)
-    jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")), chat=bool(body.get("chat")))
-    return s
+    return tasks.from_url(url, cut_from=a, cut_to=b, want_text=bool(body.get("transcribe") or body.get("auto")), want_chat=bool(body.get("chat")), streamer=who,
+                          kind="film" if body.get("kind") == "film" else "stream", **known_lang(body.get("lang")), **({"auto": "on"} if body.get("auto") else {}))
 
 
 @app.post("/api/sources/{id}/retry")
@@ -390,27 +394,9 @@ def make_clips(id: str, body: dict = Body()):
     s = need("sources", id)
     if s["status"] != "ready":
         raise HTTPException(400, "Видео ещё обрабатывается")
-    who = tasks.streamer_of(s)
-    settings = render.merge(render.DEFAULTS, body.get("settings"))
-    settings = desk.dress(settings, who)
-    settings["captions"]["chunks"] = None
-    back = db.get("fons", settings["fon"]["id"]) if settings["fon"]["id"] else None
-    n = len(db.all("clips", source_id=id))
-    out = []
-    for i, m in enumerate(body["moments"]):
-        a, b = clean_range(s, m["start"], m["end"])
-        st = render.merge(settings, {"hook": {"text": m["card"]}} if m.get("card") else {})
-        if back and back.get("duration"):  # у каждого ролика свой кусок фона
-            st["fon"]["start"] = round(random.uniform(0, max(0, back["duration"] - (b - a))), 1)
-        if body.get("vary"):
-            st = desk.vary(st, [c["settings"] for c in out[-3:]])
-        st = render.merge(st, brand.default())
-        known = next((k for k in s.get("moments") or [] if abs(k["start"] - float(m.get("was") or m["start"])) < 0.01), None)
-        if known:
-            desk.decide(id, known, True)
-        out.append(db.insert("clips", {"source_id": id, "title": f"Ролик {n + i + 1}", "start": a, "end": b, "settings": st,
-                                       "status": "draft", "description": who.get("description") or ""}))
-    return out
+    for m in body["moments"]:
+        clean_range(s, m["start"], m["end"])
+    return tasks.new_clips(s, body["moments"], body.get("settings"), bool(body.get("vary")))
 
 
 @app.get("/api/clips")
@@ -425,7 +411,7 @@ def clips():
         src = srcs.get(c["source_id"]) or {}
         dur = render.timeline(c, b, tasks.words_of(c["source_id"]) if b and c["settings"]["banner"].get("mode") == "pause" else [], src)[0]
         out.append({**{k: c.get(k) for k in ("id", "source_id", "title", "description", "start", "end", "status", "error",
-                                             "rendered_at", "size", "clean")},
+                                             "rendered_at", "size", "clean", "cover", "lang", "auto", "auto_note")},
                     "source_title": src.get("title"), "duration": dur, "profile": p.get("name"), "platforms": p.get("platforms"),
                     "desc_start": p.get("desc_start"), "desc_end": p.get("desc_end"), "has_banner": bool(b),
                     "look": rules.checklist(p or None, "tt")})
@@ -457,6 +443,7 @@ def delete_clip(id: str):
         if p["status"] in ("scheduled", "missed"):
             db.delete("posts", p["id"])
     db.delete("clips", id)
+    covers.drop(id)
     for clean in (False, True):
         try:
             tasks.clip_file(id, clean).unlink(missing_ok=True)
@@ -521,6 +508,38 @@ def clip_ideas(id: str):
     return tasks.ideas(need("clips", id))
 
 
+@app.post("/api/clips/{id}/covers")
+def draw_covers(id: str, body: dict = Body()):
+    c = need("clips", id)
+    need("sources", c["source_id"])
+    return tasks.make_covers(id, str(body.get("text") or "").strip(), str(body.get("place") or "middle"))
+
+
+@app.post("/api/clips/{id}/cover")
+def choose_cover(id: str, body: dict = Body()):
+    """Выбирает обложку. Пустой file — без обложки."""
+    c = need("clips", id)
+    if c["status"] in ("queued", "rendering"):
+        raise HTTPException(409, "Ролик сейчас собирается. Дождись конца")
+    if not body.get("file"):
+        ch = {"cover": None}
+    elif not covers.file(str(body["file"])):
+        raise HTTPException(404, "Такой обложки уже нет, нарисуй заново")
+    else:
+        ch = {"cover": {"file": body["file"], "t": float(body.get("t") or 0), "text": str(body.get("text") or "")[:60]}}
+    if c["status"] == "done" and render.merge(render.DEFAULTS, c["settings"])["cover"]["embed"]:
+        ch["status"] = "draft"  # обложка вклеена в ролик, его надо пересобрать
+    return db.update("clips", id, **ch)
+
+
+@app.get("/media/cover/{name}")
+def cover_media(name: str, download: bool = False):
+    p = covers.file(name)
+    if not p:
+        raise HTTPException(404)
+    return FileResponse(p, filename="обложка.jpg" if download else None)
+
+
 @app.post("/api/clips/{id}/translate")
 def translate_clip(id: str, body: dict = Body()):
     need("clips", id)
@@ -531,28 +550,7 @@ def translate_clip(id: str, body: dict = Body()):
 
 @app.post("/api/check")
 def check(body: dict = Body()):
-    st = render.merge(render.DEFAULTS, body.get("settings"))
-    b = db.get("banners", st["banner"]["id"]) if st["banner"]["id"] else None
-    clip = {"start": float(body["start"]), "end": float(body["end"]), "settings": st}
-    src = db.get("sources", str(body.get("source_id") or ""))
-    words = tasks.words_of(src["id"]) if src and st["banner"]["mode"] == "pause" else []
-    total, pause = render.timeline(clip, b, words, src)
-    mine = [p for p in db.all("posts") if st["profile"] and p.get("profile") == st["profile"] and p["status"] in ("published", "draft_sent")]
-    day = time.strftime("%Y-%m-%d")
-    today = [p for p in mine if time.strftime("%Y-%m-%d", time.localtime(p.get("published_at") or p["created"])) == day]
-    out = rules.check(st, total, b, pause=pause, source=src, solid=tasks.solid_of(b, st), sent_today=len(today), first_day=len(today) == len(mine))
-    hook = st["hook"]["text"].replace("*", " ")
-    if any(profanity.is_bad(w, tasks.bad_words()) for w in hook.split()):
-        out.append({"ok": False, "text": "В тексте на экране мат: за это режут показы"})
-    if b and st["banner"]["mode"] == "pause" and pause and pause[1] > 6:
-        out.append({"ok": None, "text": f"Баннер идёт {pause[1]:.0f} сек, зрители могут уйти: спроси файл покороче"})
-    if b and tasks.streamer_of(src).get("no_banner"):
-        out.append({"ok": False, "text": f"Программа стримера {tasks.streamer_of(src)['name']} не платит за ролики с чужой рекламой"})
-    if src and st["profile"] and desk.sent_before(src["id"], clip, st["profile"], str(body.get("id") or "")):
-        out.append({"ok": False, "text": "Этот момент уже отдавали этому заказчику"})
-    return {"punches": tasks.punches({**clip, "source_id": src["id"]}, pause) if src and st["punch"]["on"] else [],
-            "peak": tasks.loud_peak({**clip, "source_id": src["id"]}) if src else 0, "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
-            "solid": tasks.solid_of(b, st)[0]}
+    return desk.check(body)
 
 
 @app.post("/api/clips/{id}/copy")
@@ -563,7 +561,7 @@ def copy_clip(id: str, body: dict = Body()):
     st = render.merge(render.DEFAULTS, c["settings"])
     st["profile"] = p["id"] if p else None
     return db.insert("clips", {"source_id": c["source_id"], "title": f"{c['title']}, {p['name'] if p else 'копия'}"[:160], "start": c["start"], "end": c["end"],
-                               "settings": st, "status": "draft", "description": c.get("description", "")})
+                               "settings": st, "status": "draft", "description": c.get("description", ""), **{k: c[k] for k in ("moment", "lang", "cover") if c.get(k)}})
 
 
 @app.post("/api/clips/{id}/follow")
@@ -887,6 +885,40 @@ def delete_brand(id: str):
     db.delete("brands", id)
 
 
+# ---------- автопилот ----------
+@app.get("/api/pilot")
+def pilot_state():
+    wait = [{**{k: c.get(k) for k in ("id", "source_id", "title", "description", "status", "rendered_at", "cover", "lang", "moment")}, "warnings": pilot.warnings(c)}
+            for c in db.all("clips") if c.get("auto") == "wait"]
+    return {"options": pilot.options(), "zones": pilot.ZONES, "wait": wait}
+
+
+@app.post("/api/pilot")
+def pilot_options(body: dict = Body()):
+    try:
+        return pilot.save(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/sources/{id}/auto")
+def pilot_start(id: str):
+    """Запускает автопилот на уже загруженной записи."""
+    s = need("sources", id)
+    if s.get("story"):
+        raise HTTPException(400, "История уже собрана, автопилоту тут делать нечего")
+    if s.get("auto") in ("on", "making"):
+        raise HTTPException(409, "Автопилот уже работает с этим видео")
+    db.update("sources", id, auto="on", auto_judged=any("reason" in m for m in s.get("moments") or []))
+    pilot.advance(id)
+
+
+@app.post("/api/clips/{id}/decide")
+def pilot_decide(id: str, body: dict = Body()):
+    need("clips", id)
+    return {"text": pilot.decide(id, bool(body.get("yes")))}
+
+
 # ---------- нейросети ----------
 @app.post("/api/ai/{provider}/test")
 def test_ai(provider: str):
@@ -1063,7 +1095,7 @@ def meta():
             "rubrics": db.setting("rubrics", story.RUBRICS), "rubrics_en": story.RUBRICS_EN, "langs": transcribe.LANGS, "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
             "punch": render.PUNCH, "twitch_tool": bool(tasks.twitch_tool()),
             "ai": llm.state(), "punch_beat": render.BEAT, "grades": {k: {"name": n, "m": m} for k, (n, m) in brand.GRADES.items()},
-            "fonts": font_list(), "quality": db.setting("quality", "normal"), "source_res": db.setting("source_res", 1080),
+            "fonts": font_list(), "quality": db.setting("quality", "normal"), "tt_stats": bool(db.setting("tt_stats")), "source_res": db.setting("source_res", 1080),
             "models": transcribe.MODELS, "safe": rules.SAFE, "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
             "keys": {k: bool(db.setting(k)) for k in SECRET_KEYS}, "redirects": {p: redirect_uri(p) for p in ("yt", "tt")}}
 
@@ -1100,6 +1132,8 @@ def save_settings(body: dict = Body()):
     for k in ("bad_words", "judge_rules"):
         if k in body:
             db.set_setting(k, str(body[k] or "")[:3000])
+    if "tt_stats" in body:
+        db.set_setting("tt_stats", bool(body["tt_stats"]))
     if body.get("quality") in ("normal", "best"):
         db.set_setting("quality", body["quality"])
     if str(body.get("source_res")) in ("1080", "1440", "2160"):
@@ -1218,17 +1252,7 @@ def create_posts(body: dict = Body()):
         checked.append((it, clip, acc))
     out = []
     for it, clip, acc in checked:
-        when = float(it["scheduled_at"]) if it.get("scheduled_at") else None
-        # YouTube сам выпустит ролик по расписанию, поэтому публичный отправляем сразу
-        remote = acc["platform"] == "yt" and when and it["privacy"] == "public"
-        p = db.insert("posts", {
-            "clip_id": clip["id"], "account_id": acc["id"], "platform": acc["platform"], "account_name": acc["name"],
-            "title": str(it.get("title") or "")[:300], "description": str(it.get("description") or "")[:5000],
-            "privacy": it.get("privacy"), "paid": bool(it.get("paid")), "scheduled_at": when,
-            "live_at": when if remote else None, "profile": clip["settings"].get("profile"), "status": "scheduled",
-            "speech": tasks.lang_of(db.get("sources", clip["source_id"])), "lang": clip.get("lang") or tasks.lang_of(db.get("sources", clip["source_id"]))})
-        if remote or not when:
-            tasks.enqueue_post(p)
+        p = tasks.new_post(clip, acc, it.get("title"), it.get("description"), it.get("privacy"), bool(it.get("paid")), float(it["scheduled_at"]) if it.get("scheduled_at") else None)
         out.append(p["id"])
     return out
 
@@ -1286,6 +1310,19 @@ def delete_post(id: str):
     if p["status"] in ("queued", "publishing"):
         raise HTTPException(409, "Ролик уже отправляется")
     db.delete("posts", id)
+
+
+# ---------- просмотры ----------
+@app.get("/api/learn")
+def learned():
+    return learn.report()
+
+
+@app.post("/api/learn/refresh")
+def refresh_views():
+    if not db.all("accounts"):
+        raise HTTPException(400, "Сначала подключи аккаунты в настройках: просмотры приходят оттуда")
+    return learn.collect(force=True)
 
 
 # ---------- задачи ----------

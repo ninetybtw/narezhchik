@@ -1,6 +1,7 @@
 """Что делают фоновые задачи: импорт, расшифровка, рендер, публикация."""
 import json
 import math
+import random
 import re
 import shutil
 import subprocess
@@ -9,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from . import brand, banners, brain, captions, chat, config, db, faces, film, fon, jobs, live, llm, media, music, notify, render, rules, senses, sounds, story, transcribe
-from .publish import PLATFORMS
+from . import brand, banners, brain, captions, chat, config, covers, db, faces, film, fon, jobs, learn, live, media, music, notify, render, rules, senses, sounds, story, transcribe
+from .publish import PLATFORMS, PublishError
 
 MISSED_AFTER = 2 * 3600
 SOCKET_TIMEOUT = 30  # сколько ждать молчащий сервер видео
@@ -388,6 +389,7 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
         shutil.rmtree(folder, ignore_errors=True)  # источник удалили, пока шёл разбор
         return
     if job["params"].get("transcribe") and info["acodec"]:
+        db.update("sources", id, transcript="running")
         jobs.add("transcribe", id, s["title"])
 
 
@@ -421,6 +423,7 @@ def find(id: str, duration: float, count=10, min_len=20, max_len=45) -> list[dic
                             again + 0.4 * sounds.heat(sounds_of(id), media.HOP, duration), count, min_len, max_len)
     talk = chat.heat(msgs, loud, media.HOP, duration, who.get("ignore_chat") or ())[0] if msgs else np.zeros(max(1, int(duration / media.HOP)))
     p = sounds_of(id)
+    known = learn.effects()
     out = media.find_moments(loud, duration, [w for w in words_of(id) if not w.get("x")], who.get("per_stream") or count, min_len, max_len,
                              talk + 0.5 * sounds.heat(p, media.HOP, duration) + 0.8 * again)
     for m in out:
@@ -428,7 +431,9 @@ def find(id: str, duration: float, count=10, min_len=20, max_len=45) -> list[dic
         q = p[int(m["start"] / sounds.STEP): int(m["end"] / sounds.STEP) + 1]
         m["why"] = [w for w, on in (("чат", talk[a:b].max(initial=0) > 0.35), ("смех", len(q) and q[:, 0].max() > 0.4),
                                     ("крик", len(q) and q[:, 1].max() > 0.4), ("пересматривают", again[a:b].max(initial=0) > 0.6)) if on]
-    return out
+        if k := learn.bonus(m, s, known):  # похожее на этом канале уже заходило или проваливалось
+            m["taste"], m["score"] = k, max(1, min(100, m["score"] + k))
+    return sorted(out, key=lambda m: -m["score"])
 
 
 def _tr_error(job, text, cancelled):
@@ -489,7 +494,7 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
                           words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
                           punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else [],
                           sfx_file(st["sfx"]["id"]), config.MUSIC / song["file"] if song else None,
-                          logo, db.setting("quality") == "best")
+                          logo, db.setting("quality") == "best", covers.of(clip) if st["cover"]["embed"] else None)
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
@@ -528,7 +533,7 @@ def watch_streams() -> None:
             if w.get("hold"):
                 db.update("streamers", w["id"], hold=False)
         elif not w.get("hold") and live.free_gb() >= live.STOP_GB:  # hold — этот эфир остановили руками
-            start_live(w["url"], f"{w['name']}, эфир {time.strftime('%d.%m %H:%M')}", w["id"])
+            start_live(w["url"], f"{w['name']}, эфир {time.strftime('%d.%m %H:%M')}", w["id"], more={"auto": "on"} if w.get("auto") else None)
             notify.send(f"{w['name']} вышел в эфир, записываю")
 
 
@@ -566,7 +571,7 @@ def forget_old(days: int) -> int:
 
 
 def slow_tick() -> None:
-    for job in (watch_streams, remind_deadlines, lambda: forget_old(int(db.setting("keep_days", 0) or 0))):
+    for job in (watch_streams, remind_deadlines, learn.collect, set_covers, lambda: forget_old(int(db.setting("keep_days", 0) or 0))):
         try:
             job()
         except Exception:  # noqa: BLE001
@@ -694,8 +699,73 @@ def judge_job(job: dict, ctx: jobs.Ctx) -> None:
     who = streamer_of(s)
     rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
     out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
-                      lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream", lang_of(s))
+                      lambda p: ctx.progress(0.3 + 0.7 * p, "Нейросети оценивают моменты"), feel, s.get("kind") or "stream", lang_of(s), learn.taste())
     db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
+
+
+# ---------- ролики и посты ----------
+def from_url(url: str, **more) -> dict:
+    """Ставит ссылку на скачивание."""
+    s = db.insert("sources", {"title": url, "url": url, "status": "queued", "want_text": True, "want_chat": False, **more})
+    src_dir(s["id"]).mkdir(parents=True)
+    jobs.add("download", s["id"], url, transcribe=s["want_text"], chat=s["want_chat"])
+    return s
+
+
+def new_clips(s: dict, moments: list[dict], settings: dict | None = None, vary: bool = False, decide: bool = True) -> list[dict]:
+    """Ролики из моментов записи: шаблон стримера, фирменный стиль, у каждого свой кусок залипалки."""
+    from . import desk
+
+    who = streamer_of(s)
+    settings = desk.dress(render.merge(render.DEFAULTS, settings), who)
+    settings["captions"]["chunks"] = None
+    back = db.get("fons", settings["fon"]["id"]) if settings["fon"]["id"] else None
+    n, out = len(db.all("clips", source_id=s["id"])), []
+    for i, m in enumerate(moments):
+        a, b = round(max(0.0, float(m["start"])), 3), round(min(float(s["duration"]), float(m["end"])), 3)
+        st = render.merge(settings, {"hook": {"text": m["card"]}} if m.get("card") else {})
+        if back and back.get("duration"):
+            st["fon"]["start"] = round(random.uniform(0, max(0, back["duration"] - (b - a))), 1)
+        if vary:
+            st = desk.vary(st, [c["settings"] for c in out[-3:]])
+        st = render.merge(st, brand.default())
+        known = next((k for k in s.get("moments") or [] if abs(k["start"] - float(m.get("was") or m["start"])) < 0.01), None)
+        if known and decide:
+            desk.decide(s["id"], known, True)
+        out.append(db.insert("clips", {"source_id": s["id"], "title": f"Ролик {n + i + 1}", "start": a, "end": b, "settings": st, "status": "draft",
+                                       "description": who.get("description") or "",
+                                       **({"moment": {k: known[k] for k in ("why", "score", "marks", "by") if known.get(k)}} if known else {})}))
+    return out
+
+
+def new_post(clip: dict, acc: dict, title, description, privacy: str | None, paid: bool, when: float | None) -> dict:
+    speech = lang_of(db.get("sources", clip["source_id"]))
+    # YouTube сам выпустит ролик по расписанию, поэтому публичный отправляем сразу
+    remote = acc["platform"] == "yt" and when and privacy == "public"
+    p = db.insert("posts", {
+        "clip_id": clip["id"], "account_id": acc["id"], "platform": acc["platform"], "account_name": acc["name"],
+        "title": str(title or "")[:300], "description": str(description or "")[:5000], "privacy": privacy, "paid": paid, "scheduled_at": when,
+        "live_at": when if remote else None, "profile": clip["settings"].get("profile"), "status": "scheduled",
+        "speech": speech, "lang": clip.get("lang") or speech})
+    if remote or not when:
+        enqueue_post(p)
+    return p
+
+
+def set_covers() -> None:
+    """Обложки на YouTube ставятся, только когда он закончил обрабатывать ролик."""
+    for p in db.all("posts", status="published"):
+        if p["platform"] != "yt" or p.get("cover") or not p.get("remote_id") or time.time() - p["created"] > 7 * 86400 or time.time() - (p.get("cover_try") or 0) < 300:
+            continue
+        pic, acc = covers.of(db.get("clips", p["clip_id"])), db.get("accounts", p.get("account_id") or "")
+        if not pic or not acc:
+            continue
+        db.update("posts", p["id"], cover_try=time.time())
+        try:
+            if PLATFORMS["yt"].set_cover(acc, p["remote_id"], pic.read_bytes()):
+                db.update("posts", p["id"], cover="set")
+        except PublishError as e:
+            db.update("posts", p["id"], cover="failed", cover_error=str(e)[:300])
 
 
 # ---------- тексты роликов ----------
@@ -711,7 +781,21 @@ def ideas(c: dict) -> dict:
     who, sheet = streamer_of(s), None
     if db.setting("ai_eyes", True) and src_file(s).exists():
         sheet = senses.frames(src_file(s), {**c, "peak": c["start"] + loud_peak(c)}, who.get("face"), s["duration"])
-    return brain.titles(inside, before, msgs, who.get("name") or s["title"], sheet, s.get("kind") or "stream", c.get("lang") or lang_of(s))
+    return brain.titles(inside, before, msgs, who.get("name") or s["title"], sheet, s.get("kind") or "stream", c.get("lang") or lang_of(s), learn.taste())
+
+
+def make_covers(id: str, text: str, place: str = "middle", count: int = 4) -> list[dict]:
+    """Варианты обложки из самых удачных кадров ролика."""
+    c = db.get("clips", id)
+    s, st = db.get("sources", c["source_id"]), render.merge(render.DEFAULTS, c["settings"])
+    if not src_file(s).exists():
+        raise media.MediaError("Исходник стёрт с диска, кадры взять неоткуда")
+    back = db.get("fons", st["fon"]["id"]) if st["layout"] == "fon" and st["fon"]["id"] else None
+    if st["layout"] == "fon" and (not back or back["status"] != "ready"):
+        raise media.MediaError("Залипалка не выбрана или ещё не готова")
+    speed = render.clamp(st["speed"], 0.5, 2)
+    times = covers.moments(src_file(s), c, c["start"] + loud_peak(c) * speed, count)
+    return covers.make(c, s, src_file(s), times, text[:60], place, (fon_file(back), back["kind"] == "gen") if back else None)
 
 
 def translate_clip(id: str, to: str) -> dict:
@@ -783,6 +867,8 @@ def publish_job(job: dict, ctx: jobs.Ctx) -> None:
     if not clip or clip["status"] != "done" or not path.exists():
         raise media.MediaError("Готового файла нет. Собери ролик заново")
     ctx.progress(0, "Отправляю")
+    if acc["platform"] == "ig" and clip.get("cover"):
+        post = {**post, "cover_ms": covers.moment_ms(clip, path)}
     result = PLATFORMS[acc["platform"]].publish(acc, path, post, lambda p: ctx.progress(p, "Отправляю"))
     db.update("posts", post["id"], published_at=time.time(), error=None, **result)
 

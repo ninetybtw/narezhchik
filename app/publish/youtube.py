@@ -123,3 +123,40 @@ def publish(account: dict, path, post: dict, progress) -> dict:
                 fails += 1
             else:
                 raise PublishError(_error(r))
+
+
+def stats(account: dict, posts: list[dict]) -> dict:
+    """Просмотры роликов: {id записи: {views, likes, comments}}."""
+    ids = {p["video_id"]: p["id"] for p in posts if p.get("video_id")}
+    auth, out, keys = {"Authorization": f"Bearer {fresh_token(account, _refresh)}"}, {}, list(ids)
+    with client() as c:
+        for i in range(0, len(keys), 50):
+            r = c.get("https://www.googleapis.com/youtube/v3/videos", params={"part": "statistics", "id": ",".join(keys[i:i + 50])}, headers=auth)
+            if r.status_code != 200:
+                raise PublishError(_error(r))
+            for v in r.json().get("items") or []:
+                s = v.get("statistics") or {}  # числа приходят строками, скрытых полей нет совсем
+                out[ids[v["id"]]] = {k: int(s[n]) for k, n in (("views", "viewCount"), ("likes", "likeCount"), ("comments", "commentCount")) if s.get(n) is not None}
+    return out
+
+
+def set_cover(account: dict, video: str, jpg: bytes) -> bool:
+    """Ставит обложку. False — YouTube ещё обрабатывает ролик, надо зайти позже."""
+    auth = {"Authorization": f"Bearer {fresh_token(account, _refresh)}"}
+    with client() as c:
+        r = c.get("https://www.googleapis.com/youtube/v3/videos", params={"part": "processingDetails", "id": video}, headers=auth)
+        if r.status_code != 200:
+            raise PublishError(_error(r))
+        items = r.json().get("items") or []
+        if not items:
+            raise PublishError("Ролика уже нет на канале")
+        state = (items[0].get("processingDetails") or {}).get("processingStatus")
+        if state != "succeeded":
+            if state in ("failed", "terminated"):
+                raise PublishError("YouTube не смог обработать ролик")
+            return False
+        r = c.post("https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set", params={"videoId": video, "uploadType": "media"}, content=jpg,
+                   headers={**auth, "Content-Type": "image/jpeg"})
+        if r.status_code != 200:
+            raise PublishError("Обложка не встала: своя обложка доступна каналам с подтверждённым телефоном" if r.status_code == 403 else _error(r))
+    return True

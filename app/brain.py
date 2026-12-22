@@ -146,7 +146,7 @@ def judge(moments: list[dict], words, chat, duration, title: str, rules: str = "
             a, b = m["start"], m["end"]
         out.append({**m, "start": round(max(0, a), 2), "end": round(min(duration, b), 2), "local": local,
                     "score": 0 if r["reject"] else round(0.35 * local + 0.65 * mine), "reason": r["reason"][:300], "reject": r["reject"][:200],
-                    "eyes": r["needs_eyes"], "see": r["see"][:300], "by": by, "split": split[:300], "card": r["add_text"][:60] if r["add"] == "context" else ""})
+                    "marks": {k: r[k] for k in ("hook", "clear", "emotion", "payoff", "quote")}, "eyes": r["needs_eyes"], "see": r["see"][:300], "by": by, "split": split[:300], "card": r["add_text"][:60] if r["add"] == "context" else ""})
     return sorted(out, key=lambda m: -m["score"])
 
 

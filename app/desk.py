@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, db, live, llm, media, render, rules, tasks
+from . import banners, config, covers, db, live, llm, media, profanity, render, rules, tasks
 
 REASONS = {"skuchno": "Скучно", "neponyatno": "Непонятно без контекста", "otrezok": "Не тот отрезок", "povtor": "Повтор", "nelzya": "Нельзя публиковать"}
 STREAMER = {"name": "", "url": "", "description": "", "ne_brat": "", "face": None, "ads": [], "words": [], "ignore_chat": [], "template": None,
@@ -134,6 +134,8 @@ def export(c: dict, file: Path, clean: Path | None) -> Path:
     shutil.copy2(file, folder / f"{name}.mp4")
     if clean and clean.exists():
         shutil.copy2(clean, folder / f"{name} (без мата, для YouTube).mp4")
+    if (cover := covers.of(c)):
+        shutil.copy2(cover, folder / f"{name}, обложка.jpg")
     rows = [c["title"], ""]
     rows += [x for x in ((p or {}).get("desc_start"), c.get("description"), (p or {}).get("desc_end")) if x]
     if p:
@@ -193,3 +195,30 @@ def storage() -> dict:
     size = lambda d: sum(p.stat().st_size for p in d.rglob("*") if p.is_file()) if d.exists() else 0  # noqa: E731
     return {"free": shutil.disk_usage(config.DATA).free, "sources": size(config.SOURCES), "clips": size(config.CLIPS),
             "models": size(config.MODELS), "out": size(config.DATA / "out")}
+
+
+# ---------- проверка ролика ----------
+def check(body: dict) -> dict:
+    """Условия заказчика, баннер, мат в надписи и времена, нужные предпросмотру."""
+    st = render.merge(render.DEFAULTS, body.get("settings"))
+    b = db.get("banners", st["banner"]["id"]) if st["banner"]["id"] else None
+    clip = {"start": float(body["start"]), "end": float(body["end"]), "settings": st}
+    src = db.get("sources", str(body.get("source_id") or ""))
+    words = tasks.words_of(src["id"]) if src and st["banner"]["mode"] == "pause" else []
+    total, pause = render.timeline(clip, b, words, src)
+    mine = [p for p in db.all("posts") if st["profile"] and p.get("profile") == st["profile"] and p["status"] in ("published", "draft_sent")]
+    day = time.strftime("%Y-%m-%d")
+    today = [p for p in mine if time.strftime("%Y-%m-%d", time.localtime(p.get("published_at") or p["created"])) == day]
+    out = rules.check(st, total, b, pause=pause, source=src, solid=tasks.solid_of(b, st), sent_today=len(today), first_day=len(today) == len(mine))
+    hook = st["hook"]["text"].replace("*", " ")
+    if any(profanity.is_bad(w, tasks.bad_words()) for w in hook.split()):
+        out.append({"ok": False, "text": "В тексте на экране мат: за это режут показы"})
+    if b and st["banner"]["mode"] == "pause" and pause and pause[1] > 6:
+        out.append({"ok": None, "text": f"Баннер идёт {pause[1]:.0f} сек, зрители могут уйти: спроси файл покороче"})
+    if b and tasks.streamer_of(src).get("no_banner"):
+        out.append({"ok": False, "text": f"Программа стримера {tasks.streamer_of(src)['name']} не платит за ролики с чужой рекламой"})
+    if src and st["profile"] and sent_before(src["id"], clip, st["profile"], str(body.get("id") or "")):
+        out.append({"ok": False, "text": "Этот момент уже отдавали этому заказчику"})
+    return {"punches": tasks.punches({**clip, "source_id": src["id"]}, pause) if src and st["punch"]["on"] else [],
+            "peak": tasks.loud_peak({**clip, "source_id": src["id"]}) if src else 0, "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
+            "solid": tasks.solid_of(b, st)[0]}

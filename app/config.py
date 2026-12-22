@@ -20,13 +20,14 @@ SFX = DATA / "sfx"
 MUSIC = DATA / "music"
 LOGOS = DATA / "logos"
 OWN_FONTS = DATA / "fonts"
+COVERS = DATA / "covers"
 MODELS = DATA / "models"
 
 OUT_W, OUT_H = 1080, 1920
 
 
 def ensure_dirs() -> None:
-    for d in (DATA, SOURCES, BANNERS, CLIPS, FONS, SFX, MUSIC, LOGOS, OWN_FONTS, MODELS):
+    for d in (DATA, SOURCES, BANNERS, CLIPS, FONS, SFX, MUSIC, LOGOS, OWN_FONTS, COVERS, MODELS):
         d.mkdir(parents=True, exist_ok=True)
 
 

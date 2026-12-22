@@ -34,6 +34,7 @@ DEFAULTS = {
                  "accent": "#ffe14d", "box_color": "#000000", "y": 0.52, "upper": True, "anim": "none", "chunks": None},
     "hook": {"text": "", "style": "box", "font": "rubik", "size": 84, "color": "#111111", "box_color": "#ffffff",
              "accent": "#e0312d", "y": 0.14, "dur": 0, "anim": "none"},
+    "cover": {"embed": False},
     "profile": None,
 }
 
@@ -128,6 +129,7 @@ def true_colors(text: str) -> str:
 
 
 PUNCH = {"zoom": 0.12, "up": 0.2, "hold": 1.5, "down": 0.3}  # приближение на сильной фразе
+COVER_TAIL = 0.4
 BEAT = {"zoom": 0.07, "up": 0.06, "hold": 0.02, "down": 0.35}  # толчок в такт музыке
 
 
@@ -160,7 +162,7 @@ STOP = {"blur": f"gblur=sigma=18:enable='{{on}}',{shade(0.8)}:enable='{{on}}'", 
 
 def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_path: Path | None, ass_path: Path,
           chunks: list[dict], words: list[dict] = (), fon_path: Path | None = None, extra=(), fon_square: bool = False, punches=(), sfx: Path | None = None, song: Path | None = None,
-          logo: tuple[dict, Path] | None = None, best: bool = False) -> tuple[list[str], str]:
+          logo: tuple[dict, Path] | None = None, best: bool = False, cover: Path | None = None) -> tuple[list[str], str]:
     """Возвращает аргументы ffmpeg и текст ASS-файла (его надо записать до запуска)."""
     s = merge(DEFAULTS, clip["settings"])
     speed = clamp(s["speed"], 0.5, 2)
@@ -322,7 +324,12 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
     text = captions.ass(captions.for_clip(chunks, clip["start"], clip["end"], speed, pause, hide), s["captions"], s["hook"], total, pause, events, s["tag"], s["outro"])
     if old_matrix():
         text = true_colors(text)
-    f.append(f"[{last}]ass=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(brand.fonts_dir())}',format=yuv420p[v]")
+    f.append(f"[{last}]ass=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(brand.fonts_dir())}',format=yuv420p[{'vt' if cover else 'v'}]")
+    if cover:  # обложка последним кадром: её выберут в TikTok и Instagram
+        inputs += ["-i", str(cover)]
+        f.append(f"[vt]tpad=stop_mode=clone:stop_duration={COVER_TAIL + .2}[vu];[{n}:v:0]scale={W}:{H}:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p[cv];"
+                 f"[vu][cv]overlay=enable='gte(t,{total - 0.5 / fps:.4f})'[v]")
+        n += 1
 
     # --- звук ---
     if source.get("has_audio"):
@@ -372,7 +379,7 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
     mix = "".join(tracks)
     level = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000" if s["loud"] else "alimiter=limit=0.95"
     f.append(f"[{main}]{mix}amix=inputs={len(tracks) + 1}:duration=first:normalize=0,{level}[a]")
-    dur = total
+    dur = total + (COVER_TAIL if cover else 0)
 
     args = [*inputs, "-filter_complex", ";".join(f), "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}",
             *encoder(best), "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
@@ -383,12 +390,13 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
 
 
 def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_progress=None, cancelled=None,
-           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None, song=None, logo=None, best=False) -> bool:
+           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None, song=None, logo=None, best=False, cover=None) -> bool:
     """Собирает ролик. Возвращает True, если рядом сделана версия с запикиванием (*.clean.mp4)."""
     ass_path, part, clean = out.with_suffix(".ass"), out.with_suffix(".part.mp4"), out.with_suffix(".clean.mp4")
-    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx, song, logo, best)
+    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx, song, logo, best, cover)
     ass_path.write_text(text, encoding="utf-8")
     total, pause = timeline(clip, banner, words, source)
+    total += COVER_TAIL if cover else 0
     how = merge(DEFAULTS, clip["settings"])["mat"]["clean"]
     spans = beeps(clip, words, pause, extra) if how != "off" else []
     clean_part = out.with_suffix(".clean.part.mp4")
@@ -406,6 +414,20 @@ def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_pr
         return bool(spans) and how != "always"
     finally:
         for p in (ass_path, part, clean_part, *(out.with_suffix(x) for x in (".cube", ".mask.png", ".ring.png"))):
+            p.unlink(missing_ok=True)
+
+
+def still(clip: dict, source: dict, src_path: Path, out: Path, fon: tuple[Path, bool] | None = None, logo=None) -> None:
+    """Один кадр ролика в JPEG: тот же граф фильтров, что у видео."""
+    ass_path = out.with_suffix(".ass")
+    args, text = build(clip, source, src_path, None, None, ass_path, [], (), fon[0] if fon else None, (), bool(fon and fon[1]), logo=logo)
+    ass_path.write_text(text, encoding="utf-8")
+    i = args.index("-filter_complex")
+    try:  # JPEG хранит цвет по BT.601
+        media.run_ffmpeg([*args[:i], "-filter_complex", args[i + 1] + ";[v]scale=out_color_matrix=bt601:out_range=pc,format=yuvj420p[j];[a]anullsink",
+                          "-map", "[j]", "-frames:v", "1", "-q:v", "2", str(out)])
+    finally:
+        for p in (ass_path, out.with_suffix(".cube")):
             p.unlink(missing_ok=True)
 
 

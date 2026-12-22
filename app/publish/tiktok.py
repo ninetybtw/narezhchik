@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from .. import db
 from .common import PublishError, client, fresh_token, need_setting, read_at
 
 API = "https://open.tiktokapis.com/v2"
@@ -27,7 +28,7 @@ ERRORS = {
 def auth_url(redirect: str, state: str) -> tuple[str, str]:
     key, _ = need_setting("tiktok_client_key", "tiktok_client_secret")
     verifier = secrets.token_urlsafe(48)
-    q = {"client_key": key, "response_type": "code", "scope": "user.info.basic,video.upload", "redirect_uri": redirect,
+    q = {"client_key": key, "response_type": "code", "scope": "user.info.basic,video.upload" + (",video.list" if db.setting("tt_stats") else ""), "redirect_uri": redirect,
          "state": state, "code_challenge_method": "S256",
          # у TikTok для компьютера challenge — hex, а не base64url, как в стандарте
          "code_challenge": hashlib.sha256(verifier.encode()).hexdigest()}
@@ -70,8 +71,35 @@ def chunks(size: int) -> tuple[int, int]:
     return 32 * MB, size // (32 * MB)
 
 
+def _refresh(t: dict) -> dict:
+    return _token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
+
+
+def stats(account: dict, posts: list[dict]) -> dict:
+    """Сначала узнаём, какие черновики уже опубликованы, потом спрашиваем их просмотры."""
+    auth, out = {"Authorization": f"Bearer {fresh_token(account, _refresh)}"}, {}
+    with client() as c:
+        for p in [p for p in posts if not p.get("video_id") and p.get("remote_id")][:20]:  # не больше 30 запросов в минуту
+            d = _data(c.post(f"{API}/post/publish/status/fetch/", headers=auth, json={"publish_id": p["remote_id"]}))
+            got = d.get("publicaly_available_post_id") or []  # так, с опечаткой, поле называется в самом TikTok
+            if got:
+                p["video_id"] = str(got[0])
+                out[p["id"]] = {"video_id": p["video_id"], "status": "published", "published_at": p.get("published_at") or time.time()}
+        ids = {p["video_id"]: p["id"] for p in posts if p.get("video_id")}
+        if ids and db.setting("tt_stats"):
+            keys = list(ids)
+            for i in range(0, len(keys), 20):
+                d = _data(c.post(f"{API}/video/query/", params={"fields": "id,view_count,like_count,comment_count,share_count,share_url"}, headers=auth,
+                                 json={"filters": {"video_ids": keys[i:i + 20]}}))
+                for v in d.get("videos") or []:
+                    if str(v["id"]) in ids:
+                        x = {"views": v.get("view_count"), "likes": v.get("like_count"), "comments": v.get("comment_count"), "shares": v.get("share_count"), "url": v.get("share_url")}
+                        out.setdefault(ids[str(v["id"])], {}).update({k: n for k, n in x.items() if n is not None})
+    return out
+
+
 def publish(account: dict, path, post: dict, progress) -> dict:
-    token = fresh_token(account, lambda t: _token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]}))
+    token = fresh_token(account, _refresh)
     auth = {"Authorization": f"Bearer {token}"}
     size = path.stat().st_size
     step, count = chunks(size)

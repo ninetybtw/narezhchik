@@ -12,6 +12,7 @@ _live: dict[str, dict] = {}  # прогресс держим в памяти, ч
 _cancel: set[str] = set()
 _handlers: dict[str, tuple] = {}
 _started = False
+hooks: list = []  # что позвать, когда задача закончилась
 
 
 class Ctx:
@@ -63,6 +64,14 @@ def _fail(job: dict, text: str, cancelled: bool) -> None:
         on_error(job, text, cancelled)
 
 
+def settle(job: dict) -> None:
+    for fn in hooks:
+        try:
+            fn(job)
+        except Exception:  # noqa: BLE001
+            log.exception("После задачи %s", job["kind"])
+
+
 def listing() -> list[dict]:
     jobs = db.all("jobs")
     active = [j for j in jobs if j["status"] in ("queued", "running")]
@@ -91,6 +100,7 @@ def _run(lane: str) -> None:
         finally:
             _live.pop(id, None)
             _cancel.discard(id)
+        settle(job)
 
 
 def recover() -> None:
@@ -108,10 +118,11 @@ def recover() -> None:
             _queues[_handlers[j["kind"]][1]].put(j["id"])
 
 
-def start(scheduler=None, slow=None) -> None:
+def start(scheduler=None, slow=None) -> bool:
+    """→ True, если это первый запуск."""
     global _started
     if _started:
-        return
+        return False
     _started = True
     recover()
     for lane in ("cpu", "net", "net", "live", "live"):
@@ -131,3 +142,4 @@ def start(scheduler=None, slow=None) -> None:
                 time.sleep(60)
                 slow()
         threading.Thread(target=crawl, daemon=True).start()
+    return True

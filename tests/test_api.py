@@ -25,6 +25,7 @@ def drain():
         except Exception as e:  # noqa: BLE001
             db.update("jobs", j["id"], status="error")
             jobs._fail(j, str(e), False)
+        jobs.settle(j)
 
 
 def ok(r):

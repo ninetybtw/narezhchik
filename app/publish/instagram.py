@@ -62,7 +62,7 @@ def publish(account: dict, path, post: dict, progress) -> dict:
     with client() as c:
         box = _json(c.post(f"{GRAPH}/{ig}/media", data={
             "media_type": "REELS", "upload_type": "resumable", "caption": caption(post),
-            "share_to_feed": "true", "access_token": token}))["id"]
+            "share_to_feed": "true", "access_token": token, **({"thumb_offset": post["cover_ms"]} if post.get("cover_ms") else {})}))["id"]
         progress(0.1)
         with open(path, "rb") as f:
             _json(c.post(f"{RUPLOAD}/{box}", content=f, headers={
@@ -91,3 +91,29 @@ def publish(account: dict, path, post: dict, progress) -> dict:
         except (PublishError, httpx.TransportError):
             link = None
     return {"status": "published", "remote_id": media_id, "url": link}
+
+
+def stats(account: dict, posts: list[dict]) -> dict:
+    token, out, last = account["tokens"]["access_token"], {}, None
+    with client() as c:
+        for p in posts:
+            if not p.get("video_id"):
+                continue
+            r = c.get(f"{GRAPH}/{p['video_id']}/insights", params={"metric": "views,likes,comments,shares,saved,ig_reels_avg_watch_time", "access_token": token})
+            try:
+                rows = _json(r).get("data") or []
+            except PublishError as e:
+                code = ((r.json().get("error") or {}).get("code") if r.headers.get("content-type", "").startswith("application/json") else None)
+                if code in (10, 200, 190):  # нет права или доступ истёк: остальные ролики не спрашиваем
+                    raise PublishError("Нет права на просмотры. Получи новый токен с правом instagram_manage_insights и подключи аккаунт заново"
+                                       if code != 190 else str(e)) from e
+                last = e  # один ролик могли удалить
+                continue
+            v = {x["name"]: (x.get("values") or [{}])[0].get("value") for x in rows}
+            got = {k: v[n] for k, n in (("views", "views"), ("likes", "likes"), ("comments", "comments"), ("shares", "shares"), ("saves", "saved")) if v.get(n) is not None}
+            if v.get("ig_reels_avg_watch_time"):
+                got["watch"] = round(v["ig_reels_avg_watch_time"] / 1000, 1)  # приходит в миллисекундах
+            out[p["id"]] = got
+    if last and not out:
+        raise last
+    return out
