@@ -35,6 +35,7 @@ DEFAULTS = {
     "hook": {"text": "", "style": "box", "font": "rubik", "size": 84, "color": "#111111", "box_color": "#ffffff",
              "accent": "#e0312d", "y": 0.14, "dur": 0, "anim": "none"},
     "cover": {"embed": False},
+    "cues": [],  # звуки в нужных местах: [{id, at, volume}], at — секунды ролика без баннера-паузы
     "profile": None,
 }
 
@@ -162,7 +163,8 @@ STOP = {"blur": f"gblur=sigma=18:enable='{{on}}',{shade(0.8)}:enable='{{on}}'", 
 
 def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_path: Path | None, ass_path: Path,
           chunks: list[dict], words: list[dict] = (), fon_path: Path | None = None, extra=(), fon_square: bool = False, punches=(), sfx: Path | None = None, song: Path | None = None,
-          logo: tuple[dict, Path] | None = None, best: bool = False, cover: Path | None = None) -> tuple[list[str], str]:
+          logo: tuple[dict, Path] | None = None, best: bool = False, cover: Path | None = None,
+          cues: list[dict] = ()) -> tuple[list[str], str]:
     """Возвращает аргументы ffmpeg и текст ASS-файла (его надо записать до запуска)."""
     s = merge(DEFAULTS, clip["settings"])
     speed = clamp(s["speed"], 0.5, 2)
@@ -268,8 +270,7 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
             chain = f"[{n}:v:0]{media.color_fix(banner_path) if banner['kind'] != 'image' else ''}fps={fps},scale={pw}:{ph},setsar=1,format=rgba"
             if b["chroma"]:  # despill не ставим: он портит жёлтый и другие цвета бренда
                 chain += f",chromakey=0x{b['chroma_color'].lstrip('#')[:6]}:{clamp(b['chroma_sim'], .01, .6)}:{banners.KEY[1]}"
-            cover, ring = banners.frame(b, pw, ph)
-            for kind, png in (("mask", cover), ("ring", ring)):
+            for kind, png in zip(("mask", "ring"), banners.frame(b, pw, ph)):
                 if not png:
                     continue
                 n += 1
@@ -360,6 +361,15 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
                      f"adelay={int(at * 1000)}:all=1[x{k}]")
             tracks.append(f"[x{k}]")
             n += 1
+    for k, q in enumerate(cues[:40]):
+        if not 0 <= q["at"] < out_duration(clip):
+            continue
+        inputs += ["-i", str(q["path"])]
+        at = captions.split_pause(q["at"], q["at"] + 0.05, pause)[-1][0]
+        f.append(f"[{n}:a:0]aresample=48000,atrim=start={q.get('lead') or 0}:duration={max(0.1, total - at):.3f},asetpts=PTS-STARTPTS,volume={q.get('gain') or 0}dB,"
+                 f"volume={clamp(q.get('volume', 1), 0, 2)},aformat=channel_layouts=stereo,adelay={int(at * 1000)}:all=1[q{k}]")
+        tracks.append(f"[q{k}]")
+        n += 1
     m = s["music"]
     if song:
         inputs += ["-stream_loop", "-1", "-ss", f"{max(0, float(m['start'])):.3f}", "-t", f"{total:.3f}", "-i", str(song)]
@@ -390,10 +400,10 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
 
 
 def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_progress=None, cancelled=None,
-           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None, song=None, logo=None, best=False, cover=None) -> bool:
+           words=(), fon_path=None, extra=(), fon_square=False, punches=(), sfx=None, song=None, logo=None, best=False, cover=None, cues=()) -> bool:
     """Собирает ролик. Возвращает True, если рядом сделана версия с запикиванием (*.clean.mp4)."""
     ass_path, part, clean = out.with_suffix(".ass"), out.with_suffix(".part.mp4"), out.with_suffix(".clean.mp4")
-    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx, song, logo, best, cover)
+    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square, punches, sfx, song, logo, best, cover, cues)
     ass_path.write_text(text, encoding="utf-8")
     total, pause = timeline(clip, banner, words, source)
     total += COVER_TAIL if cover else 0

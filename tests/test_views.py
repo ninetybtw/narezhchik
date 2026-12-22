@@ -143,6 +143,7 @@ def test_finds_what_works(data):
     t = learn.taste()
     assert "Зашло: «Ролик 10»" in t and "реакция «смех»: лучше" in t
     r = learn.report()
+    assert [x["value"] for x in r["effects"]] == ["смех"]  # зеркальный «чат» второй раз не показываем
     assert r["count"] == 12 and r["best"][0]["title"] == "Ролик 10"
 
 

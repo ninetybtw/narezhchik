@@ -31,7 +31,7 @@ const mask = w => w.replace(/^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su, (_, a
 
 export class Stage {
   constructor(canvas, video, { onChange, onTime, safe, styles, key }) {
-    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], grades: {}, logo: null, punchCfg: null, beatCfg: null, song: null, audio: null,
+    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], sounds: [], heard: -1, clips: {}, grades: {}, logo: null, punchCfg: null, beatCfg: null, song: null, audio: null,
       banner: null, fon: null, drag: null, playing: false, now: 0 });
     this.ctx = canvas.getContext('2d');
     canvas.width = 540; canvas.height = 960;
@@ -54,7 +54,7 @@ export class Stage {
     this.raf = requestAnimationFrame(loop);
   }
 
-  destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); this.audio?.pause(); }
+  destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); this.audio?.pause(); for (const a of Object.values(this.clips)) a.pause(); }
 
   setClip(clip) { this.clip = clip; this.s = clip.settings; this.stop(); this.seek(0); }
 
@@ -114,7 +114,25 @@ export class Stage {
     if (!this.held) this.video.play().catch(() => { this.playing = false; });
   }
 
+  // Звуки ролика: играем те, мимо которых только что прошли.
+  cues() {
+    const s = this.s, now = this.toBase(this.now);
+    let was = this.heard;
+    if (was < 0 && now < .1) was = -.001; // звук на самой первой секунде
+    this.heard = this.playing && !this.held ? now : -1;
+    if (this.heard < 0 || was < -.5 || now < was || now - was > .5) return;
+    const list = [...s.cues, ...(s.punch.on && s.sfx.id ? this.punches.slice(0, 2).map(at => ({ id: s.sfx.id, at, volume: s.sfx.volume })) : [])];
+    for (const q of list) {
+      if (!(q.at > was && q.at <= now)) continue;
+      const x = this.sounds.find(k => k.id === q.id);
+      if (!x) continue;
+      const a = this.clips[q.id] ||= Object.assign(new Audio(`/media/sfx/${q.id}`), { preload: 'auto' });
+      a.volume = Math.min(1, q.volume * 10 ** ((x.gain || 0) / 20)); a.currentTime = x.lead || 0; a.play().catch(() => {});
+    }
+  }
+
   tick(dt) {
+    if (this.s) this.cues();
     const { video, clip, pause } = this;
     if (!clip || !this.playing || video.seeking) return;
     if (this.held) {

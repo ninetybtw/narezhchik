@@ -37,10 +37,15 @@ def clip_file(id: str, clean: bool = False) -> Path:
     return config.CLIPS / f"{id}{'.clean' if clean else ''}.mp4"
 
 
-def sfx_file(id: str | None) -> Path | None:
-    f = db.get("sfx", id) if id else None
-    p = config.SFX / f["file"] if f else None
-    return p if p and p.exists() else None
+def cues_of(st: dict, punches_: list[float]) -> list[dict]:
+    """Все звуки ролика с путями к файлам: расставленные руками и на приближениях."""
+    want = [*st["cues"], *({"id": st["sfx"]["id"], "at": t, "volume": st["sfx"]["volume"]} for t in punches_[:2] if st["sfx"]["id"])]
+    out = []
+    for q in want:
+        f = db.get("sfx", q["id"] or "")
+        if f and (config.SFX / f["file"]).exists():
+            out.append({"path": config.SFX / f["file"], "at": float(q["at"]), "volume": q.get("volume", 1), "gain": f.get("gain"), "lead": f.get("lead")})
+    return out
 
 
 def fon_file(f: dict) -> Path:
@@ -489,12 +494,12 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
         raise media.MediaError("Логотип удалён. Выбери другой или убери его")
     db.update("clips", clip["id"], status="rendering", error=None)
     ctx.progress(0, "Собираю ролик")
+    zooms = punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else []
     clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
                           clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
                           words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
-                          punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else [],
-                          sfx_file(st["sfx"]["id"]), config.MUSIC / song["file"] if song else None,
-                          logo, db.setting("quality") == "best", covers.of(clip) if st["cover"]["embed"] else None)
+                          zooms, None, config.MUSIC / song["file"] if song else None,
+                          logo, db.setting("quality") == "best", covers.of(clip) if st["cover"]["embed"] else None, cues_of(st, zooms))
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)

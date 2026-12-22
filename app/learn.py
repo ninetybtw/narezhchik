@@ -130,7 +130,7 @@ def effects(rows: list[dict] | None = None) -> list[dict]:
     out = []
     for f in {f for r in rows for f in r["facts"]}:
         a, b = [r["x"] for r in rows if f in r["facts"]], [r["x"] for r in rows if f not in r["facts"]]
-        if len(a) < 3 or len(b) < 3:
+        if len(a) < 4 or len(b) < 4:
             continue
         k = min(len(a), len(b))
         d = (statistics.mean(a) - statistics.mean(b)) * k / (k + 5)
@@ -157,10 +157,19 @@ def taste(limit: int = 5) -> str:
     return "\n".join([*(["Зашло: " + "; ".join(good)] if good else []), *(["Не зашло: " + "; ".join(bad)] if bad else []), *(["Закономерности: " + "; ".join(ef)] if ef else [])])
 
 
+def once(es: list[dict], total: int) -> list[dict]:
+    """«Надпись есть: больше» и «надписи нет: меньше» — одно и то же. Оставляем то, что можно сделать."""
+    out: list[dict] = []
+    for e in sorted(es, key=lambda e: (e["value"] == "нет", not e["up"], -abs(e["x"]))):
+        if not any(o["what"] == e["what"] and o["n"] + e["n"] == total and o["up"] != e["up"] for o in out):
+            out.append(e)
+    return sorted(out, key=lambda e: -abs(e["x"]))
+
+
 def report() -> dict:
     rows = results()
     top = sorted(rows, key=lambda r: -r["x"])
     brief = lambda r: {"title": r["post"].get("title") or r["clip"]["title"], "views": r["views"], "times": round(2 ** abs(r["x"]), 1), "up": r["x"] > 0,  # noqa: E731
                        "clip_id": r["clip"]["id"], "source_id": r["clip"]["source_id"], "net": r["net"]}
-    return {"count": len(rows), "need": NEED, "effects": effects(rows)[:12], "best": [brief(r) for r in top[:5]] if len(rows) >= 3 else [],
+    return {"count": len(rows), "need": NEED, "effects": once(effects(rows), len(rows))[:10], "best": [brief(r) for r in top[:5]] if len(rows) >= 3 else [],
             "errors": {a["name"]: a["stats_error"] for a in db.all("accounts") if a.get("stats_error")}}

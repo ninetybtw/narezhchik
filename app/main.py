@@ -14,8 +14,9 @@ from urllib.parse import unquote, urlparse
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
-from . import banners, brain, brand, captions, chat, config, covers, db, desk, faces, film, fon, jobs, learn, live, llm, media, music, notify, overlays, pilot, profanity, render, rules, story, tasks, transcribe
+from . import banners, brain, brand, captions, chat, config, covers, db, desk, faces, film, fon, jobs, learn, library, live, llm, media, notify, overlays, pilot, profanity, render, rules, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
@@ -461,7 +462,7 @@ def apply_style(id: str):
             continue
         st = render.merge(render.DEFAULTS, c["settings"])
         own = render.merge(render.DEFAULTS, o["settings"])
-        st["captions"]["chunks"], st["hook"]["text"] = own["captions"]["chunks"], own["hook"]["text"]
+        st["captions"]["chunks"], st["hook"]["text"], st["cues"] = own["captions"]["chunks"], own["hook"]["text"], own["cues"]
         st["follow"], st["music"]["start"] = own["follow"], own["music"]["start"] if own["music"]["id"] == st["music"]["id"] else st["music"]["start"]
         if st["fon"]["id"] == own["fon"]["id"]:
             st["fon"]["start"] = own["fon"]["start"]
@@ -731,28 +732,66 @@ def fon_media(id: str, poster: bool = False):
     return FileResponse(config.FONS / (f"{id}.jpg" if poster else f["file"]))
 
 
-# ---------- звуки ----------
+# ---------- звуки и музыка ----------
+@app.get("/api/library")
+def library_list():
+    return library.listing()
+
+
+async def take_sound(req: Request, name: str, folder: str = "", kind: str | None = None, note: str = "") -> dict:
+    title, ext = split_name(name, library.AUDIO)
+    tmp = config.DATA / "in" / f"{secrets.token_hex(6)}{ext}"
+    tmp.parent.mkdir(exist_ok=True)
+    await save_body(req, tmp)
+    try:
+        how, x = await run_in_threadpool(library.add, tmp, title, folder[:120], kind, note)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if how == "bad":
+        raise HTTPException(400, f"«{title}» не похож на звук: файл пустой, немой или повреждён")
+    return {**x, "same": how == "same"}
+
+
+@app.put("/api/library/upload")
+async def upload_sound(req: Request, name: str, folder: str = "", note: str = ""):
+    """Звук или трек: куда положить, решает длина."""
+    return await take_sound(req, name, folder, None, note)
+
+
+@app.put("/api/library/zip")
+async def upload_zip(req: Request, name: str, note: str = ""):
+    title, _ = split_name(name, {".zip"})
+    ref = f"{secrets.token_hex(6)}.zip"
+    (config.DATA / "in").mkdir(exist_ok=True)
+    await save_body(req, config.DATA / "in" / ref)
+    return jobs.add("library", ref, f"Архив «{title}»", note=note[:200])
+
+
+def sound_kind(kind: str) -> str:
+    if kind not in library.SECTIONS:
+        raise HTTPException(404, "Не найдено")
+    return kind
+
+
+@app.patch("/api/library/{kind}")
+def change_sounds(kind: str, body: dict = Body()):
+    return {"count": library.change(sound_kind(kind), [str(x) for x in body.get("ids") or []], body)}
+
+
+@app.post("/api/library/{kind}/delete")
+def delete_sounds(kind: str, body: dict = Body()):
+    return {"count": library.drop(sound_kind(kind), [str(x) for x in body.get("ids") or []])}
+
+
+@app.post("/api/library/{kind}/{id}/move")
+def move_sound(kind: str, id: str):
+    need(sound_kind(kind), id)
+    return library.move(kind, id)
+
+
 @app.get("/api/sfx")
 def sfx_list():
     return db.all("sfx")
-
-
-@app.put("/api/sfx/upload")
-async def upload_sfx(req: Request, name: str):
-    title, ext = split_name(name, {".mp3", ".wav", ".ogg", ".m4a"})
-    file = f"{secrets.token_hex(6)}{ext}"
-    await save_body(req, config.SFX / file)
-    if not len(media.loudness(config.SFX / file)):
-        (config.SFX / file).unlink(missing_ok=True)
-        raise HTTPException(400, "В файле нет звука")
-    return db.insert("sfx", {"name": title, "file": file})
-
-
-@app.delete("/api/sfx/{id}")
-def delete_sfx(id: str):
-    f = need("sfx", id)
-    db.delete("sfx", id)
-    (config.SFX / f["file"]).unlink(missing_ok=True)
 
 
 @app.get("/media/sfx/{id}")
@@ -760,7 +799,6 @@ def sfx_media(id: str):
     return FileResponse(config.SFX / need("sfx", id)["file"])
 
 
-# ---------- музыка ----------
 @app.get("/api/music")
 def music_list():
     return db.all("music")[::-1]
@@ -768,22 +806,13 @@ def music_list():
 
 @app.put("/api/music/upload")
 async def upload_music(req: Request, name: str):
-    title, ext = split_name(name, {".mp3", ".wav", ".ogg", ".m4a", ".flac"})
-    file = f"{secrets.token_hex(6)}{ext}"
-    path = config.MUSIC / file
-    await save_body(req, path)
-    n = len(media.loudness(path)) * media.HOP
-    if n < 5:
-        path.unlink(missing_ok=True)
-        raise HTTPException(400, "Это не похоже на трек: в нём меньше пяти секунд звука")
-    return db.insert("music", {"name": title, "file": file, "duration": round(n, 2), **music.analyse(path, n)})
+    return await take_sound(req, name, kind="music")
 
 
 @app.delete("/api/music/{id}")
 def delete_music(id: str):
-    m = need("music", id)
-    db.delete("music", id)
-    (config.MUSIC / m["file"]).unlink(missing_ok=True)
+    need("music", id)
+    library.drop("music", [id])
 
 
 @app.get("/media/music/{id}")
@@ -1071,7 +1100,7 @@ def template_list():
 
 def frameless(settings: dict) -> dict:
     """Рамки вебки и чужой рекламы у каждой записи свои: в шаблон они не входят."""
-    return render.merge(render.DEFAULTS, {**settings, "ads": [], "follow": [], "split": {**settings.get("split", {}), "face": render.DEFAULTS["split"]["face"]}})
+    return render.merge(render.DEFAULTS, {**settings, "ads": [], "follow": [], "cues": [], "split": {**settings.get("split", {}), "face": render.DEFAULTS["split"]["face"]}})
 
 
 @app.post("/api/templates")

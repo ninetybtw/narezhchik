@@ -2,6 +2,7 @@
 import io
 import subprocess
 
+import cv2
 import numpy as np
 import pytest
 
@@ -15,10 +16,10 @@ FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 @pytest.fixture
 def go(data, samples):
-    def run(ban=None, end=4, logo=None, chunks=(), fon_path=None, square=False, **settings):
+    def run(ban=None, end=4, logo=None, cover=None, chunks=(), fon_path=None, square=False, **settings):
         out = config.CLIPS / f"{len(list(config.CLIPS.glob('*.mp4')))}.mp4"
         clip = {"start": 0, "end": end, "settings": render.merge({**render.DEFAULTS, "layout": "crop"}, settings)}
-        render.render(clip, SRC, samples / "src.mp4", ban, samples / "ban.png" if ban else None, list(chunks), out, logo=logo, fon_path=fon_path, fon_square=square)
+        render.render(clip, SRC, samples / "src.mp4", ban, samples / "ban.png" if ban else None, list(chunks), out, logo=logo, fon_path=fon_path, fon_square=square, cover=cover)
         assert sorted(p.suffix for p in config.CLIPS.iterdir() if p.stem.startswith(out.stem)) == [".mp4"]  # временное убрано
         return out
     return run
@@ -196,11 +197,14 @@ def test_everything_at_once(go, data, samples):
     raw.write_bytes((samples / "ban.png").read_bytes())
     x = brand.add_logo(raw, "Л")
     ch = [{"s": 0, "e": 3, "text": "вот блять", "words": [{"s": 0, "e": 1, "w": "вот"}, {"s": 1, "e": 3, "w": "блять"}]}]
+    cover = data / "cover.jpg"
+    cover.write_bytes(cv2.imencode(".jpg", np.full((1920, 1080, 3), 255, np.uint8))[1].tobytes())
     for mode in ("once", "pause", "every", "full"):
-        f = go(BAN, end=5, logo=brand.logo_file(x["id"]), chunks=ch, banner={**B, "mode": mode, "enter": "pop", "idle": "shake", "radius": .2, "border": 6, "chroma": True, "opacity": .9, "stop": "blur"},
+        f = go(cover=cover, ban=BAN, end=5, logo=brand.logo_file(x["id"]), chunks=ch, banner={**B, "mode": mode, "enter": "pop", "idle": "shake", "radius": .2, "border": 6, "chroma": True, "opacity": .9, "stop": "blur"},
                look={"grade": "film", "sharp": .3, "clean": True}, captions={"on": True, "style": "word", "anim": "pop"}, hook={"text": "Да *вот*", "anim": "rise"},
                tag={"text": "@я"}, outro={"text": "Конец"}, bar={"on": True})
         assert red(shot(f, 4 if mode == "pause" else 2.2)).any()
+        assert shot(f, media.probe(f)["duration"] - .15).min() > 200  # обложка в конце
 
 
 def test_repeat_every_n_seconds():

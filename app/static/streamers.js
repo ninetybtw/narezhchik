@@ -22,6 +22,8 @@ export async function streamersPage(root, meta, jobs) {
       s.no_banner && h('p', { class: 'warn' }, 'Программа этого стримера не платит за ролики с чужим баннером.'), s.ne_brat && h('p', {}, h('b', {}, 'Не брать: '), s.ne_brat),
       s.url && h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.watch, onchange: act(async e => { await api('PATCH', `/api/streamers/${s.id}`, { watch: e.target.checked }); await reload(s.id); }) }),
         h('span', {}, 'Записывать эфиры самому', h('small', {}, 'Раз в минуту проверяю канал, пока программа открыта. Час эфира занимает 3–4 ГБ'))),
+      s.url && s.watch && h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.auto, onchange: act(async e => { await api('PATCH', `/api/streamers/${s.id}`, { auto: e.target.checked }); await reload(s.id); }) }),
+        h('span', {}, 'И сразу делать из них ролики', h('small', {}, 'Автопилот соберёт ролики после эфира и спросит, выкладывать ли'))),
       h('div', { class: 'row' }, s.url && h('button', { class: 'main', onclick: act(async () => { fill(box, h('p', { class: 'mute' }, 'Читаю канал…')); try { vods(s, box, await api('GET', `/api/streamers/${s.id}/videos`)); } catch (e) { fill(box); throw e; } }) }, 'Показать записи канала'),
         s.url && h('button', { onclick: act(async () => { await api('POST', '/api/sources/url', { url: s.url, live: true, transcribe: true, streamer: s.id }); jobs(); toast('Записываю эфир. Он появился в списке видео'); }) }, 'Записать эфир сейчас'),
         h('button', { onclick: () => { draft = structuredClone(s); draw(); } }, 'Изменить'),
@@ -46,7 +48,7 @@ export async function streamersPage(root, meta, jobs) {
         f('Язык', h('select', { onchange: e => { v.lang = e.target.value || null; } }, [['', 'Как в настройках'], ...Object.entries(meta.langs)].map(([k, t]) => h('option', { value: k, selected: k === (v.lang || '') }, t))), 'На нём распознаётся речь и пишутся надписи'),
         f('Моментов с одного эфира', num('per_stream', 'сколько найдётся')), f('Минимальный балл', num('min_score', `как в настройках, ${meta.threshold}`))),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v.no_banner, onchange: e => { v.no_banner = e.target.checked; } }), 'Его программа не принимает чужие баннеры'),
-      h('div', { class: 'row' }, h('button', { class: 'main', onclick: act(async () => { const { id, created, face, ads, watch, hold, ...body } = v; const r = id ? await api('PATCH', `/api/streamers/${id}`, body) : await api('POST', '/api/streamers', body); await reload(r.id); toast('Карточка сохранена'); }) }, 'Сохранить'),
+      h('div', { class: 'row' }, h('button', { class: 'main', onclick: act(async () => { const { id, created, face, ads, watch, auto, hold, ...body } = v; const r = id ? await api('PATCH', `/api/streamers/${id}`, body) : await api('POST', '/api/streamers', body); await reload(r.id); toast('Карточка сохранена'); }) }, 'Сохранить'),
         h('button', { class: 'quiet', onclick: () => { draft = null; draw(); } }, 'Отмена')));
   }
   draw();

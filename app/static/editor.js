@@ -2,6 +2,7 @@
 import { act, api, debounce, fill, h, parseTime, plural, time, toast } from './lib.js';
 import { LOOKS, merge, shuffle } from './looks.js';
 import { FONTS, Stage, fontsReady, ownFonts } from './stage.js';
+import { pick as pickSound } from './library.js';
 import { storyForm } from './story.js';
 
 const NAMES = { draft: 'не собран', queued: 'в очереди', rendering: 'собирается', done: 'готов', error: 'ошибка' };
@@ -50,7 +51,7 @@ export async function editor(root, id, meta, clipId) {
       playBtn.textContent = stage.playing ? 'Пауза' : 'Смотреть'; drawTape(); drawZoom(); },
   });
 
-  stage.punchCfg = meta.punch; stage.beatCfg = meta.punch_beat; stage.grades = meta.grades;
+  stage.punchCfg = meta.punch; stage.beatCfg = meta.punch_beat; stage.grades = meta.grades; stage.sounds = sfx;
   // ---------- сохранение ----------
   const save = debounce(async () => {
     const c = clip, body = { settings: { ...c.settings, captions: { ...c.settings.captions } } };
@@ -63,7 +64,7 @@ export async function editor(root, id, meta, clipId) {
     const r = await api('POST', '/api/check', { id: c.id, settings: c.settings, start: c.start, end: c.end, source_id: id }).catch(() => null);
     if (r && c === clip) { checks = r; stage.punches = r.punches; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
   }, 120);
-  function touched() { save(); check(); }
+  function touched() { stage.sounds = sfx; save(); check(); }
 
   async function open(c) {
     await save.flush();
@@ -249,7 +250,7 @@ export async function editor(root, id, meta, clipId) {
       h('div', { class: 'items', id: 'moments' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
         h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
         h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`), m.why?.length ? h('span', { class: 'why' }, m.why.join(', ')) : null,
-          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.split && h('small', { class: 'warnt full' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
+          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.see && h('small', {}, `На экране: ${m.see}`), m.taste && h('small', {}, m.taste > 0 ? `Похожие у тебя заходили: +${m.taste}` : `Похожие заходили хуже: ${m.taste}`), m.split && h('small', { class: 'warnt full' }, `Мнения разошлись (${m.by}): ${m.split}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь сам: непонятно, что случилось')),
         h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100${m.by ? `, оценил ${m.by}` : ''}`, style: `--v:${m.score}%` }),
         h('select', { class: 'drop-why', 'aria-label': 'Отбросить момент', title: 'Отбросить (X)', onchange: act(async e => { await dropMoment(m, e.target.value); }) }, h('option', { value: '' }, '✕'), Object.entries(meta.reasons).map(([k, t]) => h('option', { value: k }, t)))))),
       src.moments.length ? h('p', { class: 'mute keys' }, 'Клавиши: стрелки — выбрать, пробел — смотреть, A — взять или снять, X — отбросить') : null,
@@ -304,7 +305,7 @@ export async function editor(root, id, meta, clipId) {
         clip.error ? h('p', { class: 'err' }, clip.error) : '');
     }
   }
-  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', music: 'Музыка', brand: 'Бренд', style: 'Шаблоны' };
+  const TABS = { frame: 'Кадр', banner: 'Баннер', captions: 'Субтитры', hook: 'Текст', music: 'Звук', brand: 'Бренд', style: 'Шаблоны' };
   function tabs() {
     fill(el.tabs, ...Object.entries(TABS).map(([k, n]) => h('button', { role: 'tab', 'aria-selected': String(k === tab), onclick: () => { tab = k; tabs(); } }, n)));
     panel();
@@ -341,7 +342,7 @@ export async function editor(root, id, meta, clipId) {
           s.ads.length ? remember({ ads: s.ads }) : null, s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
         qualityNote(s), h('details', { open: s.look.clean || s.look.sharp > 0 }, h('summary', {}, 'Чёткость и шум'), range('Резкость', s.look, 'sharp', 0, 1, .05, v => v ? pct(v) : 'не трогать'), toggle('Убрать шум и квадраты сжатия', s.look, 'clean'), h('p', { class: 'mute' }, 'Видно только в собранном ролике. Резкости хватает 30–50%, больше уже режет глаз.')),
         toggle('Приближать на сильных фразах', s.punch, 'on', panel), s.punch.on && h('p', { class: 'mute' }, checks.punches?.length ? `Приближу ${plural(checks.punches.length, 'раз', 'раза', 'раз')}: ${checks.punches.map(t => time(t)).join(', ')}` : 'Резких мест в этом куске пока не видно.'),
-        s.punch.on && (sfx.length ? h('label', { class: 'field' }, h('span', {}, 'Звук на приближении'), h('select', { onchange: e => { s.sfx.id = e.target.value || null; touched(); } }, h('option', { value: '' }, 'Без звука'), sfx.map(x => h('option', { value: x.id, selected: x.id === s.sfx.id }, x.name)))) : h('p', { class: 'mute' }, 'Звуки для приближения можно загрузить в «Материалах».')),
+        s.punch.on && h('div', { class: 'field' }, h('span', {}, 'Звук на приближении'), h('div', { class: 'row' }, h('button', { onclick: act(async () => { const x = await pickSound('sfx', 'Звук на приближении'); if (!x) return; sound(x); s.sfx.id = x.id; touched(); panel(); }) }, sfx.find(x => x.id === s.sfx.id)?.name || 'Выбрать звук'), s.sfx.id && h('button', { class: 'quiet', onclick: () => { s.sfx.id = null; touched(); panel(); } }, 'Без звука'))),
         toggle('Полоса прогресса', s.bar, 'on', panel), s.bar.on && color('Цвет полосы', s.bar, 'color'),
         range('Скорость', s, 'speed', .75, 2, .05, v => '×' + v.toFixed(2), () => { trim(); }),
         range('Громкость исходника', s, 'volume', 0, 2, .05, pct),
@@ -512,6 +513,19 @@ export async function editor(root, id, meta, clipId) {
       s.outro.text.trim() ? [range('Сколько секунд', s.outro, 'dur', 1, 6, .5, v => v + ' сек'), range('Высота в кадре', s.outro, 'y', .1, .85, .01, pct), range('Размер', s.outro, 'size', 40, 150, 2, v => v), fontPick(s.outro), h('div', { class: 'row' }, color('Текст', s.outro, 'color'), color('Плашка', s.outro, 'box_color'))] : null];
   }
 
+  function coverBox() {
+    const c = clip, s = S(), text = h('input', { value: c.cover?.text ?? s.hook.text.replaceAll('*', ''), maxLength: 60, placeholder: 'Слил всё', 'aria-label': 'Текст обложки' }), grid = h('div', { class: 'covers' });
+    const place = h('select', { 'aria-label': 'Где текст' }, [['middle', 'По центру'], ['top', 'Сверху'], ['bottom', 'Снизу']].map(([k, t]) => h('option', { value: k }, t)));
+    let list = c.cover ? [c.cover] : [];
+    const choose = x => act(async () => { const r = await api('POST', `/api/clips/${c.id}/cover`, { ...(x || {}), text: text.value }); c.cover = r.cover; c.status = r.status; if (c === clip) { bar(); show(); } })();
+    const show = () => fill(grid, list.map(x => h('button', { 'aria-pressed': String(c.cover?.file === x.file), onclick: () => choose(x) }, h('img', { src: `/media/cover/${x.file}`, alt: 'Вариант обложки' }))));
+    show();
+    return h('details', { open: !!c.cover }, h('summary', {}, c.cover ? 'Обложка выбрана' : 'Обложка'), h('p', { class: 'mute' }, 'Программа выберет удачные кадры и напишет текст крупно. На YouTube обложка встанет сама, для этого канал должен быть подтверждён по телефону.'),
+      h('label', { class: 'field' }, h('span', {}, 'Текст, 2–4 слова'), text), h('div', { class: 'row' }, place, h('button', { onclick: act(async () => { await save.flush(); toast('Рисую варианты, это несколько секунд'); const v = await api('POST', `/api/clips/${c.id}/covers`, { text: text.value, place: place.value }); list = [...(c.cover ? [c.cover] : []), ...v]; show(); }) }, 'Нарисовать варианты'),
+        c.cover && h('button', { class: 'quiet', onclick: () => { list = []; choose(null).then(panel); } }, 'Без обложки')), grid,
+      toggle('Вклеить обложку последним кадром', s.cover, 'embed'), h('p', { class: 'mute' }, 'Нужно для TikTok и Instagram: там обложку берут из самого ролика. Кадр держится 0,4 секунды.'));
+  }
+
   function hookPanel() {
     const o = S().hook, area = h('textarea', { rows: 3, value: o.text, placeholder: 'Он не ожидал *такого дропа*', oninput: e => { o.text = e.target.value; touched(); } });
     const ideas = h('div', { class: 'ideas' });
@@ -523,14 +537,25 @@ export async function editor(root, id, meta, clipId) {
         fill(ideas, x.variants.map(v => h('button', { class: 'idea', onclick: () => { o.text = area.value = v.text; touched(); } }, v.text.replaceAll('*', ''), h('small', { class: v.ok ? '' : 'warnt' }, v.ok ? `В речи: «${v.proof}»` : 'Проверь сам: этого нет в речи'))),
           h('button', { class: 'idea', onclick: act(async () => { c.description = [x.caption, x.hashtags.join(' ')].filter(Boolean).join('\n\n'); await api('PATCH', `/api/clips/${c.id}`, { description: c.description }); toast('Описание сохранено, оно ждёт на странице публикации'); }) }, 'Взять описание для поста', h('small', {}, `${x.caption} ${x.hashtags.join(' ')}`)));
       }) }, 'Придумать нейросетью'), ideas,
-      ...textStyle(o), range('Сколько секунд держать', o, 'dur', 0, 20, .5, v => v ? v + ' сек' : 'весь ролик')];
+      coverBox(), ...textStyle(o), range('Сколько секунд держать', o, 'dur', 0, 20, .5, v => v ? v + ' сек' : 'весь ролик')];
   }
 
+  const sound = x => { if (!sfx.some(k => k.id === x.id)) sfx.push(x); }; // звук могли добавить в библиотеку, пока открыт редактор
+  function cuesBox() { // звуки в нужных секундах
+    const s = S(), at = () => Math.round(Math.min(stage.toBase(stage.t), stage.base - .1) * 10) / 10;
+    s.cues.sort((a, b) => a.at - b.at);
+    return [h('h3', {}, 'Звуки в ролике'), h('p', { class: 'mute' }, 'Останови ролик в нужном месте и добавь звук: он встанет ровно туда.'),
+      s.cues.map(q => { const x = sfx.find(k => k.id === q.id); return h('div', { class: 'cue' }, h('input', { class: 'tc', value: time(q.at, true), 'aria-label': 'Когда', onchange: e => { const v = parseTime(e.target.value); if (v === null || v >= stage.base) { toast('Время должно быть внутри ролика', true); e.target.value = time(q.at, true); return; } q.at = v; touched(); panel(); } }),
+        h('button', { class: 'quiet name', title: 'Показать это место', onclick: () => { stage.stop(); stage.seek(stage.pause && q.at > stage.pause[0] ? q.at + stage.pause[1] : q.at); } }, x?.name || 'звук удалён'),
+        h('input', { type: 'range', min: 0, max: 1.5, step: .05, value: q.volume, 'aria-label': 'Громкость звука', oninput: e => { q.volume = +e.target.value; touched(); } }),
+        h('button', { class: 'quiet danger', 'aria-label': 'Убрать звук', onclick: () => { s.cues.splice(s.cues.indexOf(q), 1); touched(); panel(); } }, '×')); }),
+      h('button', { disabled: s.cues.length >= 40, onclick: act(async () => { stage.stop(); const t = at(), x = await pickSound('sfx', `Звук на ${time(t, true)}`); if (!x) return; sound(x); s.cues.push({ id: x.id, at: t, volume: 1 }); touched(); panel(); }) }, 'Добавить звук в это место')];
+  }
   function musicPanel() {
     const o = S().music, song = stage.song;
-    if (!songs.length) return [h('p', {}, 'Треков пока нет. ', h('a', { href: '#/banners' }, 'Загрузить'), ' можно в «Материалах».'), rightsNote()];
     const place = m => { o.start = Math.max(0, Math.min((m.drop || 0) - (checks.peak || 0), Math.max(0, m.duration - stage.length))); };
-    return [h('label', { class: 'field' }, h('span', {}, 'Трек'), h('select', { onchange: e => { const m = songs.find(x => x.id === e.target.value) || null; o.id = m?.id || null; stage.setSong(m); if (m) place(m); touched(); panel(); } }, h('option', { value: '' }, 'Без музыки'), songs.map(m => h('option', { value: m.id, selected: m.id === o.id }, `${m.name}${m.bpm ? `, ${Math.round(m.bpm)} уд/мин` : ''}`)))),
+    const take = act(async () => { const x = await pickSound('music', 'Музыка для ролика'); if (!x) return; songs = await api('GET', '/api/music'); const m = songs.find(k => k.id === x.id); o.id = m.id; stage.setSong(m); place(m); touched(); panel(); });
+    return [cuesBox(), h('h3', {}, 'Музыка'), h('div', { class: 'row' }, h('button', { onclick: take }, song ? song.name : 'Выбрать трек'), song && h('button', { class: 'quiet', onclick: () => { o.id = null; stage.setSong(null); touched(); panel(); } }, 'Без музыки')),
       song && [range('С какого места трека', o, 'start', 0, Math.max(1, Math.floor(song.duration - 1)), .1, v => time(v, true)),
         h('button', { onclick: () => { place(song); touched(); panel(); } }, 'Самое сильное место — на пик ролика'),
         range('Громкость музыки', o, 'volume', 0, 1.5, .05, pct),
@@ -580,7 +605,7 @@ export async function editor(root, id, meta, clipId) {
     stage.setBanner(banners.find(b => b.id === next.banner.id) || null); if (!stage.banner) next.banner.id = null;
     if (next.layout === 'fon' && !next.fon.id && fons[0]) next.fon.id = fons[0].id;
     stage.setFon(fons.find(f => f.id === next.fon.id) || null); if (!stage.fon) next.fon.id = null;
-    next.follow = own.follow; stage.setSong(songs.find(m => m.id === next.music.id) || null); if (!stage.song) next.music.id = null;
+    next.follow = own.follow; next.cues = own.cues; stage.setSong(songs.find(m => m.id === next.music.id) || null); if (!stage.song) next.music.id = null;
     stage.setLogo(logos.find(x => x.id === next.logo.id) || null); if (!stage.logo) next.logo.id = null;
     if (next.captions.on && src.transcript !== 'ready') next.captions.on = false;
     safeZone(); touched();
