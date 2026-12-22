@@ -132,7 +132,7 @@ def _smooth(x: np.ndarray, sec: float) -> np.ndarray:
 
 
 def find_moments(db: np.ndarray, duration: float, words: list[dict] | None = None,
-                 count: int = 10, min_len: float = 20, max_len: float = 45) -> list[dict]:
+                 count: int = 10, min_len: float = 20, max_len: float = 45, chat: np.ndarray | None = None) -> list[dict]:
     """Ищет куски, где звук резко живее обычного, и подгоняет границы под паузы и фразы."""
     if duration <= 0:
         return []
@@ -155,22 +155,30 @@ def find_moments(db: np.ndarray, duration: float, words: list[dict] | None = Non
         if HOT.search(w["w"]) or w["w"].rstrip().endswith(("!", "?")):
             speech[max(0, a - 5): b + 5] += 0.8
     heat = heat + speech
+    if chat is not None:  # реакция разных людей надёжнее громкости
+        heat = heat + 1.4 * chat[:n]
 
     c = np.cumsum(np.insert(heat, 0, 0.0))
     step = max(1, int(1 / HOP))
+
+    def worth(s: int, L: int) -> float:
+        # пик важнее среднего: ролик держится на одном сильном месте,
+        # и хорошо, когда уже в первые секунды что-то происходит
+        w = heat[s: s + L]
+        return float((c[min(n, s + L)] - c[s]) / max(1, len(w)) + 0.5 * w.max() + 0.35 * w[: int(3 / HOP)].mean()) if len(w) else 0.0
+
     cands = []  # (оценка, начало, длина окна)
     for length in {min_len, (min_len + max_len) / 2, max_len}:
         L = min(n, max(1, int(length / HOP)))
-        avg = (c[L:] - c[:-L]) / L
-        for s in range(0, len(avg), step):
-            # пик важнее среднего: ролик держится на одном сильном месте,
-            # и хорошо, когда уже в первые секунды что-то происходит
-            v = avg[s] + 0.5 * heat[s: s + L].max() + 0.35 * heat[s: s + int(3 / HOP)].mean()
-            cands.append((v, s, L))
+        for s in range(0, n - L + 1, step):
+            cands.append((worth(s, L), s, L))
     cands.sort(key=lambda x: (-x[0], x[1]))
 
     picked: list[dict] = []
+    tries, floor = 0, 0.35 * cands[0][0]
     for v, s0, L in cands:
+        if v < floor or tries > 400:
+            break  # дальше только тихие места: лучше меньше моментов, чем пустые
         s = s0 * HOP
         # свободное место между уже выбранными кусками; окно ужимаем под него, но не короче min_len
         lo = max((m["end"] for m in picked if m["start"] <= s), default=0.0)
@@ -178,8 +186,12 @@ def find_moments(db: np.ndarray, duration: float, words: list[dict] | None = Non
         if s < lo - 2 or hi - lo < min_len:
             continue
         s = max(lo, min(s, hi - min_len))
+        tries += 1
         a, b = _snap(s, min(hi, s + L * HOP), db, words, duration, min_len, min(max_len, hi - s))
         if any(a < m["end"] and m["start"] < b for m in picked):
+            continue
+        v = worth(int(a / HOP), int((b - a) / HOP))  # границы сдвинулись, считаем заново
+        if picked and v < floor:
             continue
         k = int(np.argmax(heat[int(a / HOP): max(int(a / HOP) + 1, int(b / HOP))]))
         picked.append({"start": round(a, 2), "end": round(b, 2), "score": float(v),

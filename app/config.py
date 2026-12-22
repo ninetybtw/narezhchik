@@ -15,13 +15,14 @@ PASSWORD = os.environ.get("NAREZCHIK_PASSWORD", "")
 SOURCES = DATA / "sources"
 BANNERS = DATA / "banners"
 CLIPS = DATA / "clips"
+FONS = DATA / "fons"
 MODELS = DATA / "models"
 
 OUT_W, OUT_H = 1080, 1920
 
 
 def ensure_dirs() -> None:
-    for d in (DATA, SOURCES, BANNERS, CLIPS, MODELS):
+    for d in (DATA, SOURCES, BANNERS, CLIPS, FONS, MODELS):
         d.mkdir(parents=True, exist_ok=True)
 
 

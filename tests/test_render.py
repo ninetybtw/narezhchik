@@ -15,7 +15,7 @@ def go(samples, data, file=None, src="src.mp4", start=10, end=20, chunks=(), **s
         b = {"id": "x", "kind": "image" if file.endswith("png") else "video", "width": i["width"], "height": i["height"],
              "duration": i["duration"], "vcodec": i["vcodec"], "alpha": i["alpha"], "has_audio": bool(i["acodec"])}
     out = data / "clips" / "o.mp4"
-    clip = {"start": start, "end": end, "settings": render.merge(render.DEFAULTS, settings)}
+    clip = {"start": start, "end": end, "settings": render.merge({**render.DEFAULTS, "loud": False}, settings)}
     render.render(clip, source, samples / src, b, samples / file if file else None, list(chunks), out)
     r = media.probe(out)
     assert (r["width"], r["height"], r["vcodec"], r["acodec"]) == (1080, 1920, "h264", "aac")

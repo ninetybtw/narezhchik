@@ -4,20 +4,25 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-from . import banners, captions, config, media
+from . import banners, captions, config, media, overlays, story
+from .profanity import bad_spans, is_bad, mask
 
 W, H = config.OUT_W, config.OUT_H
+FON_BG = "0x0b0b10"  # цвет фона нарисованных залипалок
 
 DEFAULTS = {
     "layout": "blur", "zoom": 1.0, "crop_x": 0.5,
-    "split": {"face": [0.0, 0.0, 0.3, 0.3], "ratio": 0.36},
-    "speed": 1.0, "volume": 1.0, "fps": 30,
+    "split": {"face": [0.0, 0.0, 0.3, 0.3], "ratio": 0.36, "pos": "top"},
+    "fon": {"id": None, "start": 0, "room": 0}, "ads": [],
+    "speed": 1.0, "volume": 1.0, "fps": 30, "loud": True,
+    "mat": {"mask": True, "clean": "youtube"},
     "banner": {"id": None, "mode": "full", "at": 3, "dur": 0, "x": 0.05, "y": 0.62, "w": 0.9, "opacity": 1.0,
-               "fade": True, "chroma": False, "chroma_color": "#00ff00", "sound": True, "volume": 1.0, "duck": True},
+               "fade": True, "chroma": False, "chroma_color": "#00ff00", "sound": True, "volume": 1.0, "duck": True,
+               "auto": True, "where": "middle", "stop": "blur"},
     "captions": {"on": False, "style": "karaoke", "font": "montserrat", "size": 112, "color": "#ffffff",
                  "accent": "#ffe14d", "box_color": "#000000", "y": 0.52, "upper": True, "chunks": None},
     "hook": {"text": "", "style": "box", "font": "rubik", "size": 84, "color": "#111111", "box_color": "#ffffff",
-             "y": 0.14, "dur": 0},
+             "accent": "#e0312d", "y": 0.14, "dur": 0},
     "profile": None,
 }
 
@@ -59,29 +64,86 @@ def encoder() -> list[str]:
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "16M", "-bufsize", "24M"]
 
 
-def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_path: Path | None,
-          ass_path: Path, chunks: list[dict]) -> tuple[list[str], str]:
+def base_words(clip: dict, words: list[dict]) -> list[dict]:
+    """Слова ролика во времени ролика без баннера-паузы."""
+    speed = clamp(clip["settings"].get("speed", 1), 0.5, 2)
+    return [{**w, "s": max(0.0, (w["s"] - clip["start"]) / speed), "e": (min(w["e"], clip["end"]) - clip["start"]) / speed}
+            for w in words if w["e"] > clip["start"] and w["s"] < clip["end"]]
+
+
+def timeline(clip: dict, banner: dict | None, words: list[dict] = (), source: dict | None = None) -> tuple[float, tuple | None]:
+    """Полная длина ролика и баннер-пауза (когда, сколько) или None."""
+    base = out_duration(clip)
+    b = merge(DEFAULTS, clip["settings"])["banner"]
+    speed = clamp(clip["settings"].get("speed", 1), 0.5, 2)
+    joints = [(t - clip["start"]) / speed for t in (source or {}).get("joints") or [] if clip["start"] + 1 < t < clip["end"] - 0.5]
+    p = banners.pause(b, base, banner, [w for w in base_words(clip, words) if not w.get("x")], joints)
+    return base + (p[1] if p else 0), p
+
+
+def beeps(clip: dict, words: list[dict], pause=None, extra=()) -> list[tuple[float, float]]:
+    """Где запикивать мат, во времени готового ролика."""
+    out = []
+    for s, e in bad_spans(base_words(clip, words), extra):
+        out += captions.split_pause(s, e, pause)
+    return out
+
+
+def shade(k: float) -> str:
+    """Затемнение как полупрозрачный чёрный слой: так же рисует предпросмотр."""
+    return f"lutyuv=y=16+(val-16)*{k}:u=128+(val-128)*{k}:v=128+(val-128)*{k}"
+
+
+STOP = {"blur": f"gblur=sigma=18:enable='{{on}}',{shade(0.8)}:enable='{{on}}'", "dim": f"{shade(0.6)}:enable='{{on}}'",
+        "gray": f"hue=s=0:enable='{{on}}',{shade(0.8)}:enable='{{on}}'", "none": "null"}
+
+
+def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_path: Path | None, ass_path: Path,
+          chunks: list[dict], words: list[dict] = (), fon_path: Path | None = None, extra=(), fon_square: bool = False) -> tuple[list[str], str]:
     """Возвращает аргументы ffmpeg и текст ASS-файла (его надо записать до запуска)."""
     s = merge(DEFAULTS, clip["settings"])
     speed = clamp(s["speed"], 0.5, 2)
     fps = 60 if int(s["fps"]) == 60 else 30
     dur = (clip["end"] - clip["start"]) / speed
+    total, pause = timeline(clip, banner, words, source)
     inputs = ["-ss", f"{clip['start']:.3f}", "-t", f"{clip['end'] - clip['start']:.3f}", "-i", str(src_path)]
-    f = [f"[0:v:0]setpts=(PTS-STARTPTS)/{speed},fps={fps},scale=trunc(iw*sar/2)*2:ih,setsar=1[src]"]
+    n = 1
+    f = [f"[0:v:0]setpts=(PTS-STARTPTS)/{speed},fps={fps},scale=trunc(iw*sar/2)*2:ih:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p[src0]"]
+    last = "src0"
+    for i, ad in enumerate(s["ads"][:8]):  # чужая реклама на записи
+        f.append(story.blur_box(last, f"ad{i}", *map(float, ad), tag=f"a{i}"))
+        last = f"ad{i}"
+    f.append(f"[{last}]null[src]")
 
     # --- кадр ---
     cx = clamp(s["crop_x"], 0, 1)
-    if s["layout"] == "crop":
+    x, y, w, h = s["split"]["face"]
+    w, h = clamp(w, .05, 1), clamp(h, .05, 1)
+    x, y = clamp(x, 0, 1 - w), clamp(y, 0, 1 - h)
+    face = f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}"
+    layout = s["layout"]
+    if layout == "fon" and not fon_path:
+        raise media.MediaError("Выбери фон под вебку")
+    if layout == "crop":
         f.append(f"[src]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}:(iw-{W})*{cx}:(ih-{H})/2[v0]")
-    elif s["layout"] == "split":
-        x, y, w, h = s["split"]["face"]
-        w, h = clamp(w, .05, 1), clamp(h, .05, 1)
-        x, y = clamp(x, 0, 1 - w), clamp(y, 0, 1 - h)
-        top = even(H * clamp(s["split"]["ratio"], .2, .6))
-        f += ["[src]split[a][b]",
-              f"[a]crop=iw*{w}:ih*{h}:iw*{x}:ih*{y},scale={W}:{top}:force_original_aspect_ratio=increase,crop={W}:{top}[face]",
+    elif layout == "cam":
+        f.append(f"[src]{face},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[v0]")
+    elif layout in ("split", "fon"):
+        top = even(H * clamp(s["split"]["ratio"], .2, .7))
+        if layout == "fon":
+            inputs += ["-stream_loop", "-1", "-ss", f"{max(0, float(s['fon']['start'])):.3f}", "-t", f"{dur:.3f}", "-i", str(fon_path)]
+            room = int(clamp(s["fon"]["room"], 0, 400)) // 2 * 2  # тёмная полоса под надпись на стыке с вебкой
+            free = H - top - room
+            how = (f"scale={W}:{free}:out_color_matrix=bt709:out_range=tv:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={W}:{free}:(ow-iw)/2:(oh-ih)/2:color={FON_BG}"
+                   if fon_square else f"scale={W}:{free}:out_color_matrix=bt709:out_range=tv:force_original_aspect_ratio=increase,crop={W}:{free}")
+            pad_y = 0 if s["split"]["pos"] == "bottom" else room
+            f.append(f"[src]null[a];[{n}:v:0]setpts=PTS-STARTPTS,fps={fps},{how},pad={W}:{H - top}:0:{pad_y}:color={FON_BG},setsar=1[b]")
+            n, cx = n + 1, 0.5
+        else:
+            f.append("[src]split[a][b]")
+        f += [f"[a]{face},scale={W}:{top}:force_original_aspect_ratio=increase,crop={W}:{top}[face]",
               f"[b]scale={W}:{H - top}:force_original_aspect_ratio=increase,crop={W}:{H - top}:(iw-{W})*{cx}:(ih-{H - top})/2[game]",
-              "[face][game]vstack[v0]"]
+              ("[game][face]" if s["split"]["pos"] == "bottom" else "[face][game]") + "vstack[v0]"]
     else:
         ar = source["width"] / source["height"]
         fit_w, fit_h = (W, W / ar) if ar > W / H else (H * ar, H)
@@ -89,14 +151,19 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
         fw, fh = even(fit_w * z), even(fit_h * z)
         f += ["[src]split[a][b]",
               "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=9,"
-              f"scale={W}:{H}:flags=bilinear,eq=brightness=-0.12:saturation=1.1[bg]",
+              f"scale={W}:{H}:flags=bilinear,{shade(0.78)}[bg]",
               f"[b]scale={fw}:{fh},crop='min(iw,{W})':'min(ih,{H})':(iw-ow)*{cx}:(ih-oh)/2[fg]",
               "[bg][fg]overlay=(W-w)/2:(H-h)/2[v0]"]
+    last = "v0"
+    if pause:  # замираем: повторяем один кадр нужное число раз
+        on = f"between(t,{pause[0]:.4f},{pause[0] + pause[1] - 0.5 / fps:.4f})"
+        f.append(f"[v0]loop=loop={round(pause[1] * fps)}:size=1:start={round(pause[0] * fps)},"
+                 f"{STOP.get(s['banner']['stop'], STOP['blur']).format(on=on)}[vp]")
+        last = "vp"
 
     # --- баннер ---
-    last, n = "v0", 1
     b = s["banner"]
-    wins = banners.windows(b, dur, banner)
+    wins = banners.windows(b, total, banner, pause)
     sounds = []
     if wins:
         bx, by, bw, bh = banners.box(b, banner)
@@ -110,14 +177,14 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
                     inputs += ["-c:v", "libvpx-vp9"]  # встроенный декодер теряет прозрачность
                 inputs += ["-stream_loop", "-1", "-t", f"{length:.3f}", "-i", str(banner_path)]
             chain = f"[{n}:v:0]fps={fps},scale={pw}:{ph},setsar=1,format=rgba"
-            if b["chroma"]:
-                c = captions._color(b["chroma_color"])[4:]
-                chain += f",chromakey=0x{c[4:6]}{c[2:4]}{c[0:2]}:0.14:0.06,despill=type={'blue' if int(c[0:2], 16) > int(c[2:4], 16) else 'green'}"
+            if b["chroma"]:  # despill не ставим: он портит жёлтый и другие цвета бренда
+                chain += f",chromakey=0x{b['chroma_color'].lstrip('#')[:6]}:{banners.KEY[0]}:{banners.KEY[1]}"
             if clamp(b["opacity"], 0, 1) < 1:
-                chain += f",colorchannelmixer=aa={clamp(b['opacity'], 0, 1)}"
-            if b["fade"] and s["banner"]["mode"] != "full" and length > 1:
+                chain += f",format=rgba,colorchannelmixer=aa={clamp(b['opacity'], 0, 1)}"
+            if b["fade"] and b["mode"] != "full" and length > 1:
                 chain += f",fade=in:st=0:d=0.25:alpha=1,fade=out:st={length - 0.25:.3f}:d=0.25:alpha=1"
-            f.append(f"{chain},setpts=PTS-STARTPTS+{t0:.3f}/TB[b{i}]")
+            # цвета бренда: переводим в ту же матрицу, что у ролика, иначе оттенок уплывёт
+            f.append(f"{chain},format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,setpts=PTS-STARTPTS+{t0:.3f}/TB[b{i}]")
             f.append(f"[{last}][b{i}]overlay={round(bx * W)}:{round(by * H)}:eof_action=pass:"
                      f"enable='between(t,{t0:.3f},{t1:.3f})'[o{i}]")
             last = f"o{i}"
@@ -126,39 +193,73 @@ def build(clip: dict, source: dict, src_path: Path, banner: dict | None, banner_
             n += 1
 
     # --- текст ---
-    text = captions.ass(captions.for_clip(chunks, clip["start"], clip["end"], speed), s["captions"], s["hook"], dur)
+    hide = (lambda t: mask(t) if is_bad(t, extra) else t) if s["mat"]["mask"] else None
+    text = captions.ass(captions.for_clip(chunks, clip["start"], clip["end"], speed, pause, hide), s["captions"], s["hook"], total, pause,
+                        overlays.for_clip(source.get("overlays"), clip["start"], clip["end"], speed, pause))
     f.append(f"[{last}]ass=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(config.FONTS)}',format=yuv420p[v]")
 
     # --- звук ---
     if source.get("has_audio"):
         a = f"[0:a:0]asetpts=PTS-STARTPTS,atempo={speed},aresample=48000:async=1:first_pts=0,volume={clamp(s['volume'], 0, 2)}"
-        if sounds and b["duck"]:
+        if sounds and b["duck"] and not pause:
             when = "+".join(f"between(t,{t0:.3f},{t0 + d:.3f})" for _, t0, d in sounds)
             a += f",volume=0.2:enable='{when}'"
         f.append(f"{a},aformat=channel_layouts=stereo,apad[a0]")
     else:
         f.append("anullsrc=r=48000:cl=stereo[a0]")
+    main = "a0"
+    if pause:
+        at, d = pause
+        f.append(f"[a0]asplit[q1][q2];[q1]atrim=0:{at:.4f},asetpts=PTS-STARTPTS[t1];[q2]atrim=start={at:.4f},asetpts=PTS-STARTPTS[t3];"
+                 f"anullsrc=r=48000:cl=stereo,atrim=0:{d:.4f}[t2];[t1][t2][t3]concat=n=3:v=0:a=1[ap]")
+        main = "ap"
     for k, (idx, t0, d) in enumerate(sounds):
         f.append(f"[{idx}:a:0]aresample=48000,atrim=0:{d:.3f},asetpts=PTS-STARTPTS,volume={clamp(b['volume'], 0, 2)},"
                  f"aformat=channel_layouts=stereo,adelay={int(t0 * 1000)}:all=1[s{k}]")
     mix = "".join(f"[s{k}]" for k in range(len(sounds)))
-    f.append(f"[a0]{mix}amix=inputs={len(sounds) + 1}:duration=first:normalize=0,alimiter=limit=0.95[a]")
+    level = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000" if s["loud"] else "alimiter=limit=0.95"
+    f.append(f"[{main}]{mix}amix=inputs={len(sounds) + 1}:duration=first:normalize=0,{level}[a]")
+    dur = total
 
     args = [*inputs, "-filter_complex", ";".join(f), "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}",
-            *encoder(), "-pix_fmt", "yuv420p", "-g", str(fps * 2), "-flags", "+cgop", "-r", str(fps),
+            *encoder(), "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+            "-g", str(fps * 2), "-flags", "+cgop", "-r", str(fps),
             "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-movflags", "+faststart",
             "-map_metadata", "-1"]
     return args, text
 
 
-def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_progress=None, cancelled=None) -> None:
-    ass_path = out.with_suffix(".ass")
-    part = out.with_suffix(".part.mp4")
-    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks)
+def render(clip, source, src_path, banner, banner_path, chunks, out: Path, on_progress=None, cancelled=None,
+           words=(), fon_path=None, extra=(), fon_square=False) -> bool:
+    """Собирает ролик. Возвращает True, если рядом сделана версия с запикиванием (*.clean.mp4)."""
+    ass_path, part, clean = out.with_suffix(".ass"), out.with_suffix(".part.mp4"), out.with_suffix(".clean.mp4")
+    args, text = build(clip, source, src_path, banner, banner_path, ass_path, chunks, words, fon_path, extra, fon_square)
     ass_path.write_text(text, encoding="utf-8")
+    total, pause = timeline(clip, banner, words, source)
+    how = merge(DEFAULTS, clip["settings"])["mat"]["clean"]
+    spans = beeps(clip, words, pause, extra) if how != "off" else []
+    clean_part = out.with_suffix(".clean.part.mp4")
     try:
-        media.run_ffmpeg([*args, str(part)], out_duration(clip), on_progress, cancelled)
-        part.replace(out)
+        media.run_ffmpeg([*args, str(part)], total, on_progress, cancelled)
+        if spans:
+            bleep(part, spans, total, clean_part)
+        clean.unlink(missing_ok=True)
+        if spans and how == "always":
+            clean_part.replace(out)
+        else:
+            part.replace(out)
+            if spans:
+                clean_part.replace(clean)
+        return bool(spans) and how != "always"
     finally:
-        ass_path.unlink(missing_ok=True)
-        part.unlink(missing_ok=True)
+        for p in (ass_path, part, clean_part):
+            p.unlink(missing_ok=True)
+
+
+def bleep(src: Path, spans: list[tuple[float, float]], total: float, out: Path) -> None:
+    """Глушит отрезки и кладёт тон 1 кГц. Картинка копируется без пересжатия."""
+    on = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in spans)
+    media.run_ffmpeg(["-i", str(src), "-filter_complex",
+                      f"[0:a]volume=0:enable='{on}'[a];sine=f=1000:r=48000:d={total:.3f},aformat=channel_layouts=stereo,volume=1.2,"
+                      f"volume=0:enable='not({on})'[b];[a][b]amix=inputs=2:normalize=0:duration=first[o]",
+                      "-map", "0:v", "-map", "[o]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)])

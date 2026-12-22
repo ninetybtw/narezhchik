@@ -37,8 +37,8 @@ def test_topskin_rules():
 
 
 def test_playerok_area_counts_only_visible_part():
-    b = {**IMG, "height": 540}
-    s = st(profile="playerok", banner={"x": 0, "y": .4, "w": 1})
+    b = {**IMG, "height": 660}
+    s = st(profile="playerok", banner={"x": 0, "y": .1, "w": .87})
     assert bad(s, 30, b) == [] and banners.visible_area(s["banner"], b) > 1 / 6
     off = render.merge(s, {"banner": {"x": .6}})
     assert any("обрезан" in t for t in bad(off, 30, b)) and any("Площадь" in t for t in bad(off, 30, b))
@@ -116,3 +116,11 @@ def test_bundled_ffmpeg_is_visible_to_ytdlp(monkeypatch, tmp_path):
         assert config.ffmpeg().startswith(str(config.DATA)) and FFmpegFD.available()
     finally:
         config.ffmpeg.cache_clear()
+
+
+def test_silence_is_not_offered():
+    d = np.full(1850, -60.0)
+    d[520:600] = -12
+    d[1500:1560] = -10
+    m = media.find_moments(d, 185, None, 10, 20, 45)
+    assert len(m) == 2 and all(any(a <= x["end"] and x["start"] <= b for a, b in ((52, 60), (150, 156))) for x in m)

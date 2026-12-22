@@ -9,7 +9,7 @@ from app import config, db, media
 def data(tmp_path, monkeypatch):
     """Каждый тест — в своей папке данных. Кавычка и двоеточие в пути проверяют экранирование."""
     d = tmp_path / "da'ta: x"
-    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("MODELS", "models")):
+    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("FONS", "fons"), ("MODELS", "models")):
         monkeypatch.setattr(config, name, d / sub if sub else d)
     db.connect()
     return d

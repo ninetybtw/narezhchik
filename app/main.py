@@ -1,6 +1,7 @@
 """HTTP-сервер и API."""
 import base64
 import hmac
+import random
 import re
 import secrets
 import shutil
@@ -13,12 +14,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import banners, captions, config, db, jobs, media, render, rules, tasks, transcribe
+from . import banners, brain, captions, chat, config, db, fon, jobs, media, overlays, profanity, render, rules, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
 SECRET_KEYS = ("google_client_id", "google_client_secret", "tiktok_client_key", "tiktok_client_secret", "fb_app_id",
-               "fb_app_secret")
+               "fb_app_secret", "anthropic_key")
 _oauth: dict[str, dict] = {}
 
 
@@ -55,6 +56,7 @@ async def guard(req: Request, call_next):
 
 
 @app.exception_handler(PublishError)
+@app.exception_handler(brain.BrainError)
 @app.exception_handler(media.MediaError)
 async def friendly(_, e):
     return JSONResponse({"detail": str(e)}, 400)
@@ -90,7 +92,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created")
+            "url", "created", "parent")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -123,9 +125,10 @@ def url_source(body: dict = Body()):
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
     s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
-                              "want_text": bool(body.get("transcribe"))})
+                              "want_text": bool(body.get("transcribe")),
+                              "want_chat": bool(body.get("chat"))})
     tasks.src_dir(s["id"]).mkdir(parents=True)
-    jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")))
+    jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")), chat=bool(body.get("chat")))
     return s
 
 
@@ -136,8 +139,8 @@ def retry_source(id: str):
     if not db.claim("sources", id, "error", "queued"):
         raise HTTPException(409, "Это видео уже обрабатывается")
     db.update("sources", id, error=None)
-    kind = "analyze" if s.get("file") else "download"
-    jobs.add(kind, id, s["title"], transcribe=bool(s.get("want_text")))
+    kind = "story" if s.get("story") else "analyze" if s.get("file") else "download"
+    jobs.add(kind, id, s["title"], transcribe=bool(s.get("want_text")), chat=bool(s.get("want_chat")))
 
 
 @app.get("/api/sources/{id}")
@@ -180,6 +183,88 @@ def start_transcribe(id: str):
         jobs.add("transcribe", id, s["title"])
 
 
+@app.put("/api/sources/{id}/chat")
+async def upload_chat(req: Request, id: str):
+    """Файл чата из TwitchDownloader (JSON или текст)."""
+    s = need("sources", id)
+    raw = b""
+    async for part in req.stream():
+        raw += part
+        if len(raw) > 200_000_000:
+            raise HTTPException(400, "Файл чата больше 200 МБ")
+    msgs = chat.parse(raw)
+    if not msgs:
+        raise HTTPException(400, "В файле не нашлось сообщений. Нужен чат из TwitchDownloader: JSON или текст с временем")
+    a = s.get("cut_from") or 0
+    msgs = [{**m, "t": round(m["t"] - a, 2)} for m in msgs if a <= m["t"] <= a + (s.get("duration") or 1e9)]
+    if not msgs:
+        raise HTTPException(400, "Время сообщений не совпадает с видео: это чат другой записи?")
+    tasks.save_chat(id, msgs)
+    db.update("sources", id, chat=len(msgs), **({"moments": tasks.find(id, s["duration"])} if s["status"] == "ready" else {}))
+    return {"count": len(msgs)}
+
+
+@app.post("/api/sources/{id}/judge")
+def judge(id: str):
+    s = need("sources", id)
+    if s.get("transcript") != "ready":
+        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+    if not s.get("moments"):
+        raise HTTPException(400, "Сначала найди моменты")
+    if not s.get("judging"):
+        db.update("sources", id, judging=True, judge_error=None)
+        jobs.add("judge", id, f"Claude: {s['title']}")
+
+
+@app.post("/api/sources/{id}/story/suggest")
+def suggest_story(id: str):
+    s = need("sources", id)
+    if s.get("transcript") != "ready":
+        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+    if len(s.get("moments") or []) < 2:
+        raise HTTPException(400, "Для истории нужно хотя бы два момента")
+    return brain.find_story(s["moments"], tasks.words_of(id), tasks.lagged_chat(s), s["duration"], s["title"])
+
+
+@app.post("/api/sources/{id}/story")
+def make_story(id: str, body: dict = Body()):
+    s = need("sources", id)
+    if s["status"] != "ready" or s.get("story"):
+        raise HTTPException(400, "Историю собирают из готовой записи")
+    spec = story_spec(s, body)
+    base = render.merge(render.DEFAULTS, body.get("settings"))
+    base["hook"]["text"] = str(body.get("title") or "")[:200]
+    title = re.sub(r"\*", "", str(body.get("title") or "")).strip() or s["title"]
+    new = db.insert("sources", {"title": f"История: {title}"[:160], "status": "queued", "parent": id, "story": spec, "base": base,
+                                "file": "source.mp4"})
+    tasks.src_dir(new["id"]).mkdir(parents=True)
+    jobs.add("story", new["id"], new["title"])
+    return new
+
+
+@app.put("/api/sources/{id}/story")
+def change_story(id: str, body: dict = Body()):
+    s = need("sources", id)
+    if not s.get("story"):
+        raise HTTPException(400, "Это не история")
+    if s["status"] not in ("ready", "error") or any(c["status"] in ("queued", "rendering") for c in db.all("clips", source_id=id)):
+        raise HTTPException(409, "История сейчас собирается. Дождись конца")
+    spec = story_spec(need("sources", s["parent"]), body)
+    db.update("sources", id, story=spec, status="queued", error=None)
+    jobs.add("story", id, s["title"])
+
+
+def story_spec(parent: dict, body: dict) -> dict:
+    spec = story.check_spec(body, parent["duration"])
+    if len(spec["parts"]) < 2:
+        raise HTTPException(400, "Для истории нужно хотя бы два куска")
+    st = render.merge(render.DEFAULTS, body.get("settings"))
+    spec["ads"] = [list(map(float, a)) for a in st["ads"][:8]]
+    spec["cam"] = st["split"]["face"] if st["layout"] in ("split", "fon", "cam") else None
+    story.plan(spec["parts"], spec["peak"] or {"start": spec["parts"][-1]["start"], "end": spec["parts"][-1]["start"] + 1.5}, spec)  # длина
+    return spec
+
+
 @app.post("/api/sources/{id}/moments")
 def moments(id: str, body: dict = Body()):
     s = need("sources", id)
@@ -220,26 +305,35 @@ def make_clips(id: str, body: dict = Body()):
         raise HTTPException(400, "Видео ещё обрабатывается")
     settings = render.merge(render.DEFAULTS, body.get("settings"))
     settings["captions"]["chunks"] = None
+    back = db.get("fons", settings["fon"]["id"]) if settings["fon"]["id"] else None
     n = len(db.all("clips", source_id=id))
     out = []
     for i, m in enumerate(body["moments"]):
         a, b = clean_range(s, m["start"], m["end"])
+        st = render.merge(settings, {"hook": {"text": m["card"]}} if m.get("card") else {})
+        if back and back.get("duration"):  # у каждого ролика свой кусок фона
+            st["fon"]["start"] = round(random.uniform(0, max(0, back["duration"] - (b - a))), 1)
         out.append(db.insert("clips", {"source_id": id, "title": f"Ролик {n + i + 1}", "start": a, "end": b,
-                                       "settings": settings, "status": "draft", "description": ""}))
+                                       "settings": st, "status": "draft", "description": ""}))
     return out
 
 
 @app.get("/api/clips")
 def clips():
-    titles = {s["id"]: s["title"] for s in db.all("sources")}
+    srcs = {s["id"]: s for s in db.all("sources")}
+    bans = {b["id"]: b for b in db.all("banners")}
+    cards = {c["id"]: c for c in rules.cards()}
     out = []
     for c in db.all("clips"):
-        p = rules.BY_ID.get(c["settings"].get("profile")) or {}
+        p = cards.get(c["settings"].get("profile")) or {}
+        b = bans.get(c["settings"].get("banner", {}).get("id"))
+        src = srcs.get(c["source_id"]) or {}
+        dur = render.timeline(c, b, tasks.words_of(c["source_id"]) if b and c["settings"]["banner"].get("mode") == "pause" else [], src)[0]
         out.append({**{k: c.get(k) for k in ("id", "source_id", "title", "description", "start", "end", "status", "error",
-                                             "rendered_at", "size")},
-                    "source_title": titles.get(c["source_id"]), "duration": render.out_duration(c), "profile": p.get("name"),
-                    "desc_start": p.get("desc_start"), "desc_end": p.get("desc_end"),
-                    "has_banner": bool(c["settings"].get("banner", {}).get("id"))})
+                                             "rendered_at", "size", "clean")},
+                    "source_title": src.get("title"), "duration": dur, "profile": p.get("name"), "platforms": p.get("platforms"),
+                    "desc_start": p.get("desc_start"), "desc_end": p.get("desc_end"), "has_banner": bool(b),
+                    "look": rules.checklist(p or None, "tt")})
     return out[::-1]
 
 
@@ -268,10 +362,11 @@ def delete_clip(id: str):
         if p["status"] in ("scheduled", "missed"):
             db.delete("posts", p["id"])
     db.delete("clips", id)
-    try:
-        tasks.clip_file(id).unlink(missing_ok=True)
-    except PermissionError:
-        pass  # Windows держит файл, пока он открыт в плеере
+    for clean in (False, True):
+        try:
+            tasks.clip_file(id, clean).unlink(missing_ok=True)
+        except PermissionError:
+            pass  # Windows держит файл, пока он открыт в плеере
 
 
 @app.post("/api/clips/{id}/apply-style")
@@ -285,14 +380,23 @@ def apply_style(id: str):
         st = render.merge(render.DEFAULTS, c["settings"])
         own = render.merge(render.DEFAULTS, o["settings"])
         st["captions"]["chunks"], st["hook"]["text"] = own["captions"]["chunks"], own["hook"]["text"]
+        if st["fon"]["id"] == own["fon"]["id"]:
+            st["fon"]["start"] = own["fon"]["start"]
         db.update("clips", o["id"], settings=st, status="draft", error=None)
         n += 1
     return {"count": n}
 
 
+def flagged(chunks: list[dict]) -> list[dict]:
+    """Помечает мат, чтобы предпросмотр закрыл его так же, как рендер."""
+    extra = tasks.bad_words()
+    return [{**c, "words": [{**{k: v for k, v in w.items() if k != "bad"}, **({"bad": True} if profanity.is_bad(w["w"], extra) else {})}
+                            for w in c["words"]]} for c in chunks]
+
+
 @app.get("/api/clips/{id}/captions")
 def clip_captions(id: str):
-    return tasks.clip_chunks(need("clips", id))
+    return flagged(tasks.clip_chunks(need("clips", id)))
 
 
 @app.put("/api/clips/{id}/captions")
@@ -310,15 +414,40 @@ def edit_captions(id: str, body: dict = Body()):
             raise HTTPException(409, "Субтитры изменились, открой ролик заново")
         st["captions"]["chunks"] = [o if o["text"] == t.strip() else captions.retext(o, t) for o, t in zip(old, body["texts"])]
     db.update("clips", id, settings=st, status="draft")
-    return tasks.clip_chunks(db.get("clips", id))
+    return flagged(tasks.clip_chunks(db.get("clips", id)))
+
+
+@app.post("/api/clips/{id}/ideas")
+def clip_ideas(id: str):
+    """Три надписи, подпись к посту и хештеги от Claude."""
+    c = need("clips", id)
+    s = need("sources", c["source_id"])
+    words = [w for w in tasks.words_of(s["id"]) if not w.get("x")]
+    inside = [w for w in words if w["e"] > c["start"] and w["s"] < c["end"]]
+    if not inside:
+        raise HTTPException(400, "Сначала распознай речь: Claude читает текст, а не смотрит видео")
+    before = " ".join(w["w"] for w in words if c["start"] - 60 <= w["s"] < c["start"])
+    msgs = [m for m in tasks.lagged_chat(s) if c["start"] <= m["t"] <= c["end"] + 5]
+    return brain.titles(inside, before, msgs, s["title"])
 
 
 @app.post("/api/check")
 def check(body: dict = Body()):
     st = render.merge(render.DEFAULTS, body.get("settings"))
     b = db.get("banners", st["banner"]["id"]) if st["banner"]["id"] else None
-    dur = render.out_duration({"start": float(body["start"]), "end": float(body["end"]), "settings": st})
-    return {"checks": rules.check(st, dur, b), "windows": banners.windows(st["banner"], dur, b), "duration": dur}
+    clip = {"start": float(body["start"]), "end": float(body["end"]), "settings": st}
+    src = db.get("sources", str(body.get("source_id") or ""))
+    words = tasks.words_of(src["id"]) if src and st["banner"]["mode"] == "pause" else []
+    total, pause = render.timeline(clip, b, words, src)
+    mine = [p for p in db.all("posts") if st["profile"] and p.get("profile") == st["profile"] and p["status"] in ("published", "draft_sent")]
+    day = time.strftime("%Y-%m-%d")
+    today = [p for p in mine if time.strftime("%Y-%m-%d", time.localtime(p.get("published_at") or p["created"])) == day]
+    out = rules.check(st, total, b, pause=pause, source=src, solid=tasks.solid_of(b, st), sent_today=len(today), first_day=len(today) == len(mine))
+    hook = st["hook"]["text"].replace("*", " ")
+    if any(profanity.is_bad(w, tasks.bad_words()) for w in hook.split()):
+        out.append({"ok": False, "text": "В тексте на экране мат: за это режут показы"})
+    return {"checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
+            "solid": tasks.solid_of(b, st)[0]}
 
 
 @app.post("/api/render")
@@ -332,24 +461,24 @@ def start_render(body: dict = Body()):
     return {"count": n}
 
 
-def ready_file(id: str) -> tuple[dict, Path]:
+def ready_file(id: str, clean: bool = False) -> tuple[dict, Path]:
     c = need("clips", id)
-    p = tasks.clip_file(id)
+    p = tasks.clip_file(id, clean and bool(c.get("clean")))
     if c["status"] != "done" or not p.exists():
         raise HTTPException(404, "Ролик ещё не собран")
     return c, p
 
 
 @app.get("/media/clip/{id}")
-def clip_media(id: str):
-    return FileResponse(ready_file(id)[1], media_type="video/mp4", headers={"Cache-Control": "no-cache"})
+def clip_media(id: str, clean: bool = False):
+    return FileResponse(ready_file(id, clean)[1], media_type="video/mp4", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/media/clip/{id}/download")
-def clip_download(id: str):
-    c, p = ready_file(id)
+def clip_download(id: str, clean: bool = False):
+    c, p = ready_file(id, clean)
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", c["title"]).strip()[:80] or "clip"
-    return FileResponse(p, filename=f"{name}.mp4", media_type="video/mp4")
+    return FileResponse(p, filename=f"{name}{' (без мата)' if clean and c.get('clean') else ''}.mp4", media_type="video/mp4")
 
 
 # ---------- баннеры и шаблоны ----------
@@ -377,10 +506,11 @@ async def upload_banner(req: Request, name: str):
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return db.insert("banners", {"name": title, "file": file, "preview": preview, "kind": kind, "gif": ext == ".gif",
-                                 "width": info["width"], "height": info["height"],
-                                 "duration": info["duration"] if kind == "video" else 0, "vcodec": info["vcodec"],
-                                 "alpha": info["alpha"], "has_audio": bool(info["acodec"])})
+    b = {"name": title, "file": file, "preview": preview, "kind": kind, "gif": ext == ".gif", "width": info["width"], "height": info["height"],
+         "duration": info["duration"] if kind == "video" else 0, "vcodec": info["vcodec"], "alpha": info["alpha"],
+         "has_audio": bool(info["acodec"])}
+    tasks.save_solid(path, b)
+    return db.insert("banners", b)
 
 
 @app.patch("/api/banners/{id}")
@@ -396,13 +526,119 @@ def delete_banner(id: str):
     if used:
         raise HTTPException(409, "Баннер сейчас в сборке. Дождись конца")
     db.delete("banners", id)
-    for f in {b["file"], b["preview"]}:
+    for f in {b["file"], b["preview"], Path(b["file"]).with_suffix(".rgba.npy").name}:
         (config.BANNERS / f).unlink(missing_ok=True)
 
 
 @app.get("/media/banner/{id}")
 def banner_media(id: str):
     return FileResponse(config.BANNERS / need("banners", id)["preview"])
+
+
+# ---------- фоны под вебку ----------
+@app.get("/api/fons")
+def fon_list():
+    return db.all("fons")[::-1]
+
+
+@app.post("/api/fons")
+def draw_fon(body: dict = Body()):
+    mode = body.get("mode")
+    if mode not in fon.MODES:
+        raise HTTPException(400, "Выбери вид фона")
+    palette = body.get("palette") if body.get("palette") in fon.PALETTES else None
+    seed = random.randrange(1, 10**6)
+    f = db.insert("fons", {"name": f"{fon.MODES[mode]} {seed % 1000}", "kind": "gen", "mode": mode, "seed": seed, "palette": palette,
+                           "duration": max(20, min(180, int(body.get("duration") or 60))), "status": "queued"})
+    jobs.add("fon", f["id"], f"Фон «{f['name']}»")
+    return f
+
+
+@app.put("/api/fons/upload")
+async def upload_fon(req: Request, name: str):
+    title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
+    raw = f"{secrets.token_hex(6)}.raw{ext}"
+    await save_body(req, config.FONS / raw)
+    try:
+        info = media.probe(config.FONS / raw)
+        if info["duration"] < 3:
+            raise media.MediaError("Фон короче трёх секунд")
+    except BaseException:
+        (config.FONS / raw).unlink(missing_ok=True)
+        raise
+    f = db.insert("fons", {"name": title, "kind": "own", "raw": raw, "duration": info["duration"], "status": "queued"})
+    jobs.add("fon", f["id"], f"Фон «{title}»")
+    return f
+
+
+@app.delete("/api/fons/{id}")
+def delete_fon(id: str):
+    f = need("fons", id)
+    if any(c["settings"].get("fon", {}).get("id") == id and c["status"] in ("queued", "rendering") for c in db.all("clips")):
+        raise HTTPException(409, "Фон сейчас в сборке. Дождись конца")
+    jobs.cancel_ref(id)
+    db.delete("fons", id)
+    for n in (f.get("file"), f.get("raw"), f"{id}.jpg"):
+        if n:
+            (config.FONS / n).unlink(missing_ok=True)
+
+
+@app.get("/media/fon/{id}")
+def fon_media(id: str, poster: bool = False):
+    f = need("fons", id)
+    if f["status"] != "ready":
+        raise HTTPException(404)
+    return FileResponse(config.FONS / (f"{id}.jpg" if poster else f["file"]))
+
+
+# ---------- заказчики ----------
+@app.get("/api/advertisers")
+def advertisers():
+    return rules.cards()
+
+
+def card_body(body: dict) -> dict:
+    try:
+        c = rules.clean_card(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e) if "Доля" in str(e) else "Проверь числа в карточке") from e
+    if "name" in c and not c["name"]:
+        raise HTTPException(400, "Впиши название заказчика")
+    return c
+
+
+@app.post("/api/advertisers")
+def new_advertiser(body: dict = Body()):
+    c = card_body({**body, "name": body.get("name") or ""})
+    return rules.get(db.insert("advertisers", c)["id"])
+
+
+@app.put("/api/advertisers/{id}")
+def edit_advertiser(id: str, body: dict = Body()):
+    if not rules.get(id):
+        raise HTTPException(404, "Не найдено")
+    c = card_body(body)
+    if db.get("advertisers", id):
+        db.update("advertisers", id, **c)
+    else:
+        db.insert("advertisers", c, id=id)
+    return rules.get(id)
+
+
+@app.delete("/api/advertisers/{id}")
+def reset_advertiser(id: str):
+    """Свою карточку удаляет, у встроенной отменяет правки."""
+    need("advertisers", id)
+    db.delete("advertisers", id)
+
+
+@app.post("/api/advertisers/parse")
+def parse_advertiser(body: dict = Body()):
+    text = str(body.get("text") or "").strip()
+    if len(text) < 20:
+        raise HTTPException(400, "Вставь текст условий: пост из канала или правила из бота")
+    r = brain.card(str(body.get("name") or ""), text)
+    return {**r, "card": {**rules.FIELDS, **rules.clean_card(r["card"])}}
 
 
 @app.get("/api/templates")
@@ -425,7 +661,11 @@ def delete_template(id: str):
 # ---------- настройки и аккаунты ----------
 @app.get("/api/meta")
 def meta():
-    return {"profiles": rules.PROFILES, "defaults": render.DEFAULTS, "models": transcribe.MODELS, "safe": rules.SAFE,
+    return {"profiles": rules.cards(), "defaults": render.DEFAULTS, "overlays": overlays.STYLES, "key": banners.KEY,
+            "fon_modes": fon.MODES, "fon_palettes": sorted(fon.PALETTES), "bad_words": db.setting("bad_words", ""),
+            "judge_rules": db.setting("judge_rules", ""), "twitch_tool": bool(tasks.twitch_tool()),
+            "claude": {"models": {k: v[0] for k, v in brain.MODELS.items()}, "model": db.setting("claude_model", "claude-opus-5-6"),
+                       "spent": db.setting("claude_spent", 0)}, "models": transcribe.MODELS, "safe": rules.SAFE,
             "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
             "keys": {k: bool(db.setting(k)) for k in SECRET_KEYS}, "redirects": {p: redirect_uri(p) for p in ("yt", "tt")}}
 
@@ -437,6 +677,11 @@ def save_settings(body: dict = Body()):
             db.set_setting(k, str(body[k]).strip())
     if body.get("whisper_model") in transcribe.MODELS:
         db.set_setting("whisper_model", body["whisper_model"])
+    if body.get("claude_model") in brain.MODELS:
+        db.set_setting("claude_model", body["claude_model"])
+    for k in ("bad_words", "judge_rules"):
+        if k in body:
+            db.set_setting(k, str(body[k] or "")[:3000])
     if body.get("language") in ("ru", "en", ""):
         db.set_setting("language", body["language"])
     return meta()
@@ -521,14 +766,16 @@ def page(text: str, code: int) -> HTMLResponse:
 def posts():
     acc = {a["id"]: public_account(a) for a in db.all("accounts")}
     cl = {c["id"]: c for c in db.all("clips")}
+    cards = {c["id"]: c for c in rules.cards()}
     out = []
     for p in db.all("posts"):
-        prof = rules.BY_ID.get(p.get("profile")) or {}
+        prof = cards.get(p.get("profile")) or {}
         days = prof.get("submit_days")
         live = p.get("live_at") or p.get("published_at")
         out.append({**p, "account": acc.get(p["account_id"]) or {"platform": p.get("platform"), "name": p.get("account_name")},
                     "clip_title": (cl.get(p["clip_id"]) or {}).get("title"), "advertiser": prof.get("name"),
-                    "submit_by": live + days * 86400 if days and live and p["status"] == "published" else None})
+                    "min_views": prof.get("min_views"),
+                    "submit_by": live + days * 86400 if days and live and p["status"] in ("published", "draft_sent") else None})
     return out[::-1]
 
 
@@ -561,6 +808,43 @@ def create_posts(body: dict = Body()):
             tasks.enqueue_post(p)
         out.append(p["id"])
     return out
+
+
+@app.post("/api/posts/manual")
+def manual_post(body: dict = Body()):
+    """Ролик, который выложили руками: чтобы видеть срок сдачи, просмотры и выплату."""
+    c = need("clips", str(body.get("clip_id") or ""))
+    if body.get("platform") not in PLATFORMS:
+        raise HTTPException(400, "Выбери площадку")
+    url = clean_url(body.get("url"))
+    return db.insert("posts", {"clip_id": c["id"], "account_id": None, "platform": body["platform"], "account_name": str(body.get("account") or "")[:80] or "вручную",
+                               "title": c["title"], "description": "", "url": url, "profile": c["settings"].get("profile"),
+                               "published_at": time.time(), "status": "published", "manual": True})
+
+
+def clean_url(u) -> str | None:
+    u = str(u or "").strip()
+    if u and urlparse(u).scheme not in ("http", "https"):
+        raise HTTPException(400, "Ссылка должна начинаться с https://")
+    return u[:500] or None
+
+
+@app.patch("/api/posts/{id}")
+def patch_post(id: str, body: dict = Body()):
+    p = need("posts", id)
+    ch = {}
+    if "views" in body:
+        try:
+            ch["views"] = max(0, int(body["views"] or 0))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Просмотры — это число") from None
+    if body.get("payout") in ("", "sent", "paid", "rejected"):
+        ch["payout"] = body["payout"]
+    if "url" in body:
+        ch["url"] = clean_url(body["url"])
+        if ch["url"] and p["status"] == "draft_sent":  # черновик TikTok опубликовали в телефоне
+            ch.update(status="published", published_at=time.time())
+    return db.update("posts", id, **ch)
 
 
 @app.post("/api/posts/{id}/retry")

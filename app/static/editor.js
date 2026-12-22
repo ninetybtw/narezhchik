@@ -1,21 +1,26 @@
 // Рабочее место: дорожка, список роликов, кадр и настройки.
 import { act, api, debounce, fill, h, parseTime, plural, time, toast } from './lib.js';
+import { LOOKS, merge, shuffle } from './looks.js';
 import { FONTS, Stage, fontsReady } from './stage.js';
+import { storyForm } from './story.js';
 
 const NAMES = { draft: 'не собран', queued: 'в очереди', rendering: 'собирается', done: 'готов', error: 'ошибка' };
-const MODES = { full: 'Весь ролик', once: 'Один раз', middle: 'Посередине, раз в минуту', early: 'В начале, раз в минуту' };
+const MODES = { full: 'Весь ролик', once: 'Один раз', middle: 'Посередине, раз в минуту', early: 'В начале, раз в минуту', pause: 'На стоп-кадре' };
+const STOPS = { blur: 'Размыть', dim: 'Затемнить', gray: 'Обесцветить', none: 'Не менять' };
+const LAYOUTS = { blur: 'Размытый фон', crop: 'На весь экран', split: 'Вебка + игра', fon: 'Вебка + фон', cam: 'Только вебка' };
 
 export async function editor(root, id, meta, clipId) {
   let src = await api('GET', `/api/sources/${id}`);
   let banners = await api('GET', '/api/banners'), templates = await api('GET', '/api/templates');
+  let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready');
   await fontsReady;
-  let clip = null, tab = 'frame', checks = { checks: [], windows: [] }, picked = new Set(src.moments.map((_, i) => i));
+  let clip = null, peeked = null, building = null, tab = 'frame', checks = { checks: [], windows: [] }, picked = new Set(src.moments.map((_, i) => i));
   let len = { min_len: 20, max_len: 45, count: 10 }, zoomWave = [];
 
   const video = h('video', { src: `/media/source/${id}`, preload: 'auto', playsInline: true, class: 'hidden-video' });
   const canvas = h('canvas', { class: 'frame', tabIndex: 0, 'aria-label': 'Кадр ролика. Пробел — воспроизведение, стрелки двигают баннер' });
   const clock = h('span', { class: 'clock' }), playBtn = h('button', { class: 'play', onclick: () => stage.toggle() }, 'Смотреть');
-  const seek = h('input', { type: 'range', min: 0, step: 0.05, value: 0, 'aria-label': 'Позиция в ролике', oninput: () => { video.pause(); stage.seek(+seek.value); } });
+  const seek = h('input', { type: 'range', min: 0, step: 0.05, value: 0, 'aria-label': 'Позиция в ролике', oninput: () => { stage.stop(); stage.seek(+seek.value); } });
   const el = { tape: h('canvas', { class: 'tape' }), left: h('section', { class: 'left' }), panel: h('div', { class: 'panel' }),
     tabs: h('div', { class: 'tabs', role: 'tablist' }), trim: h('div', { class: 'trim' }), bar: h('div', { class: 'clip-bar' }), checks: h('div', { class: 'checks' }) };
   const stageBox = h('section', { class: 'stage' }, canvas, h('div', { class: 'transport' }, playBtn, seek, clock), el.trim);
@@ -26,11 +31,12 @@ export async function editor(root, id, meta, clipId) {
     h('div', { class: 'tape-wrap' }, el.tape),
     h('div', { class: 'work' }, h('div', { class: 'side' }, el.left, el.checks), stageBox, right));
 
+  const zoom = h('canvas', { class: 'zoom' }), trimLen = h('span', { class: 'mute' });
   const stage = new Stage(canvas, video, {
-    safe: meta.safe.tt,
+    safe: meta.safe.tt, styles: meta.overlays, key: meta.key,
     onChange: kind => { touched(); if (kind === 'size' || kind === 'move') syncInputs(); },
-    onTime: t => { if (document.activeElement !== seek || !video.paused) seek.value = t; clock.textContent = `${time(t, true)} / ${time(stage.length, true)}`;
-      playBtn.textContent = video.paused ? 'Смотреть' : 'Пауза'; drawTape(); drawZoom(); },
+    onTime: t => { seek.max = stage.length; if (document.activeElement !== seek || stage.playing) seek.value = t; clock.textContent = `${time(t, true)} / ${time(stage.length, true)}`;
+      playBtn.textContent = stage.playing ? 'Пауза' : 'Смотреть'; drawTape(); drawZoom(); },
   });
 
   // ---------- сохранение ----------
@@ -42,8 +48,8 @@ export async function editor(root, id, meta, clipId) {
   const check = debounce(async () => {
     const c = clip;
     if (!c) return;
-    const r = await api('POST', '/api/check', { settings: c.settings, start: c.start, end: c.end }).catch(() => null);
-    if (r && c === clip) { checks = r; stage.windows = r.windows; showChecks(); }
+    const r = await api('POST', '/api/check', { settings: c.settings, start: c.start, end: c.end, source_id: id }).catch(() => null);
+    if (r && c === clip) { checks = r; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
   }, 120);
   function touched() { save(); check(); }
 
@@ -52,10 +58,12 @@ export async function editor(root, id, meta, clipId) {
     clip = c;
     history.replaceState(null, '', c ? `#/video/${id}/${c.id}` : `#/video/${id}`); // без hashchange: иначе страница откроется заново
     stageBox.classList.toggle('empty', !c); right.classList.toggle('empty', !c); el.checks.hidden = !c;
+    peeked = null;
     if (!c) { stage.s = null; stage.clip = null; list(); return; }
-    stage.chunks = [];
+    stage.chunks = []; stage.pause = null; stage.windows = []; stage.overlays = src.overlays || [];
     stage.setClip(c);
     stage.setBanner(banners.find(b => b.id === c.settings.banner.id) || null);
+    stage.setFon(fons.find(f => f.id === c.settings.fon.id) || null);
     seek.max = stage.length;
     safeZone(); lock(); list(); bar(); tabs(); trim(); loadZoom(); check();
     stage.chunks = await api('GET', `/api/clips/${c.id}/captions`);
@@ -89,14 +97,13 @@ export async function editor(root, id, meta, clipId) {
   el.tape.addEventListener('click', e => {
     const t = e.offsetX / el.tape.clientWidth * src.duration;
     const c = src.clips.find(k => t >= k.start && t <= k.end);
-    if (c) return c === clip ? stage.seek((t - c.start) / stage.speed) : open(c);
+    if (c) return c === clip ? stage.seekSource(t) : open(c);
     const i = src.clips.length ? -1 : src.moments.findIndex(m => t >= m.start && t <= m.end);
     if (i >= 0) { picked.has(i) ? picked.delete(i) : picked.add(i); list(); drawTape(); }
   });
   el.tape.title = 'Нажми на вырезанный кусок, чтобы открыть его';
 
   // ---------- точная подрезка ----------
-  const zoom = h('canvas', { class: 'zoom' }), trimLen = h('span', { class: 'mute' });
   let zr = [0, 1], grab = null;
   const tIn = h('input', { class: 'tc', 'aria-label': 'Начало', onchange: () => setRange(parseTime(tIn.value), clip.end) });
   const tOut = h('input', { class: 'tc', 'aria-label': 'Конец', onchange: () => setRange(clip.start, parseTime(tOut.value)) });
@@ -119,22 +126,22 @@ export async function editor(root, id, meta, clipId) {
     const a = px(clip.start), b = px(clip.end);
     x.fillStyle = '#bfe8d0'; x.fillRect(a, 0, b - a, H);
     zoomWave.forEach((v, i) => { const p = (i + .5) / zoomWave.length * W, k = Math.max(1, v * (H / 2 - 4)); x.fillStyle = p >= a && p <= b ? '#00713a' : '#b4c1bb'; x.fillRect(p, H / 2 - k, Math.max(1, W / zoomWave.length - 1), k * 2); });
-    for (const [w0, w1] of checks.windows) { if (stage.banner) { x.fillStyle = '#e08a00'; x.fillRect(px(clip.start + w0 * stage.speed), H - 4, px(clip.start + w1 * stage.speed) - px(clip.start + w0 * stage.speed), 4); } }
+    for (const [w0, w1] of checks.windows) { if (stage.banner) { const p = px(clip.start + stage.toBase(w0) * stage.speed); x.fillStyle = '#e08a00'; x.fillRect(p, H - 4, Math.max(5, px(clip.start + stage.toBase(w1) * stage.speed) - p), 4); } }
     x.fillStyle = '#00a651'; for (const p of [a, b]) { x.beginPath(); x.roundRect(p - 4, 0, 8, H, 3); x.fill(); }
     x.fillStyle = '#14201b'; x.fillRect(px(video.currentTime) - 1, 0, 2, H);
   }
   const zt = e => zr[0] + e.offsetX / zoom.clientWidth * (zr[1] - zr[0]);
   zoom.addEventListener('pointerdown', e => {
     const t = zt(e), tol = 12 / zoom.clientWidth * (zr[1] - zr[0]);
-    video.pause();
+    stage.stop();
     grab = Math.abs(t - clip.start) < tol ? 'start' : Math.abs(t - clip.end) < tol ? 'end' : null;
-    if (grab) zoom.setPointerCapture(e.pointerId); else video.currentTime = Math.min(clip.end - .05, Math.max(clip.start, t));
+    if (grab) zoom.setPointerCapture(e.pointerId); else stage.seekSource(Math.min(clip.end - .05, Math.max(clip.start, t)));
   });
   zoom.addEventListener('pointermove', e => {
     if (!grab) { const t = zt(e), tol = 12 / zoom.clientWidth * (zr[1] - zr[0]); zoom.style.cursor = clip && (Math.abs(t - clip.start) < tol || Math.abs(t - clip.end) < tol) ? 'ew-resize' : 'pointer'; return; }
     const t = Math.round(Math.min(zr[1], Math.max(zr[0], zt(e))) * 10) / 10;
     if (grab === 'start') clip.start = Math.min(t, clip.end - 1); else clip.end = Math.max(t, clip.start + 1);
-    video.currentTime = grab === 'start' ? clip.start : Math.max(clip.start, clip.end - .1);
+    stage.seekSource(grab === 'start' ? clip.start : Math.max(clip.start, clip.end - .1));
     seek.max = stage.length; trim(); check();
   });
   zoom.addEventListener('pointerup', () => { if (grab) { grab = null; setRange(clip.start, clip.end); } });
@@ -151,9 +158,42 @@ export async function editor(root, id, meta, clipId) {
 
   // ---------- левая колонка ----------
   function list() {
-    if (el.left.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
-    const hasClips = src.clips.length > 0;
-    fill(el.left, ...(hasClips ? clipList() : momentList()));
+    if (el.left.contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    if (building) return fill(el.left, building);
+    fill(el.left, src.clips.length > 0 ? clipList() : momentList());
+  }
+  function peek(m) { // посмотреть кусок, не создавая ролик
+    if (peeked === m) return stage.toggle();
+    peeked = m; clip = null;
+    stageBox.classList.remove('empty'); el.trim.hidden = true; right.classList.add('empty'); el.checks.hidden = true;
+    stage.setBanner(null); stage.pause = null; stage.windows = []; stage.overlays = []; stage.chunks = [];
+    stage.setClip({ start: m.start, end: m.end, settings: merge(meta.defaults, {}) });
+    stage.toggle();
+  }
+  // ---------- истории ----------
+  function build(spec, title) {
+    const chosen = src.clips.length ? src.clips : src.moments.map((m, i) => ({ ...m, off: !picked.has(i) }));
+    building = storyForm({
+      spec, title, parent: src,
+      candidates: chosen.map(c => ({ start: c.start, end: c.end, label: c.title || c.text || '', on: !c.off })),
+      play: p => peek({ start: p.start, end: p.end }),
+      close: () => { building = null; if (!clip && src.clips.length) open(src.clips[0]); else list(); },
+      suggest: () => api('POST', `/api/sources/${id}/story/suggest`),
+      submit: async body => {
+        await save.flush();
+        const s = await api('POST', `/api/sources/${id}/story`, { ...body, settings: clip?.settings || src.clips[0]?.settings || templates.at(-1)?.settings || {} });
+        dispatchEvent(new Event('jobs')); toast('Склеиваю историю. Она появится в списке видео');
+        location.hash = '#/'; return s;
+      } });
+    list();
+  }
+  async function rebuild() {
+    const parent = await api('GET', `/api/sources/${src.parent}`).catch(() => { throw new Error('Исходное видео удалено, историю уже не пересобрать'); });
+    building = storyForm({ spec: src.story, title: '', parent, edit: true, candidates: src.story.parts.map(p => ({ ...p, label: '', on: true })),
+      close: () => { building = null; list(); },
+      submit: async body => { await save.flush(); await api('PUT', `/api/sources/${id}/story`, { ...body, settings: { ads: src.story.ads, split: { face: src.story.cam || [0, 0, 1, 1] }, layout: src.story.cam ? 'split' : 'blur' } });
+        dispatchEvent(new Event('jobs')); toast('Пересобираю историю'); location.hash = '#/'; } });
+    list();
   }
   function finder() {
     const num = (k, label) => h('label', {}, label, h('input', { type: 'number', min: k === 'count' ? 1 : 5, max: k === 'count' ? 40 : 180, value: len[k], onchange: e => { len[k] = +e.target.value; } }));
@@ -161,28 +201,38 @@ export async function editor(root, id, meta, clipId) {
       h('button', { onclick: act(async () => { src.moments = await api('POST', `/api/sources/${id}/moments`, len); picked = new Set(src.moments.map((_, i) => i)); src.showMoments = true; list(); drawTape(); }) }, 'Найти заново'));
   }
   function momentList() {
-    const n = picked.size;
+    const n = picked.size, chatIn = h('input', { type: 'file', accept: '.json,.txt', class: 'sr', onchange: async () => {
+      try { const x = await api('PUT', `/api/sources/${id}/chat`, chatIn.files[0]); toast(`Чат загружен: ${plural(x.count, 'сообщение', 'сообщения', 'сообщений')}`); await reload(); } catch (e) { toast(e.message, true); } } });
+    const how = ['громкости', src.transcript === 'ready' && 'речи', src.chat && 'реакциям чата'].filter(Boolean);
     return [h('h2', {}, 'Яркие моменты'),
-      h('p', { class: 'mute' }, src.has_audio ? 'Нашли по всплескам громкости' + (src.transcript === 'ready' ? ' и речи.' : '. С распознанной речью границы точнее.') : 'В видео нет звука, поэтому куски взяты подряд.'),
-      h('div', { class: 'items' }, src.moments.map((m, i) => h('label', { class: 'item' },
-        h('input', { type: 'checkbox', checked: picked.has(i), onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
-        h('span', {}, h('b', {}, `${time(m.start)} – ${time(m.end)}`), h('small', {}, m.text || `пик на ${time(m.peak)}`)), h('span', { class: 'heat', title: 'Насколько момент ярче остальных', style: `--v:${m.score}%` })))),
+      h('p', { class: 'mute' }, src.has_audio || src.chat ? `Нашли по ${how.join(how.length > 2 ? ', ' : ' и ')}.` : 'В видео нет звука, поэтому куски взяты подряд.'),
+      h('div', { class: 'items' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
+        h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
+        h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`),
+          h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь картинку: из текста не видно, что случилось')),
+        h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100`, style: `--v:${m.score}%` })))),
       h('button', { class: 'main', disabled: !n, onclick: act(() => create([...picked].sort((a, b) => a - b).map(i => src.moments[i]))) }, n ? `Создать ${plural(n, 'ролик', 'ролика', 'роликов')}` : 'Отметь моменты'),
-      finder(), h('button', { class: 'quiet', onclick: act(() => create([{ start: 0, end: Math.min(30, src.duration) }])) }, 'Вырезать вручную'), src.clips.length ? h('button', { class: 'quiet', onclick: () => { src.showMoments = false; list(); } }, 'К роликам') : null];
+      n > 1 && h('button', { onclick: () => build() }, 'Склеить в историю'),
+      src.transcript === 'ready' && h('button', { disabled: src.judging, onclick: act(async () => { await api('POST', `/api/sources/${id}/judge`); src.judging = true; dispatchEvent(new Event('jobs')); list(); }) }, src.judging ? 'Claude читает…' : 'Оценить с Claude'),
+      src.judge_error && h('p', { class: 'err' }, src.judge_error),
+      finder(),
+      h('label', { class: 'btn quietish' }, src.chat ? `Чат: ${plural(src.chat, 'сообщение', 'сообщения', 'сообщений')}, заменить` : 'Добавить чат стрима', chatIn),
+      h('button', { class: 'quiet', onclick: act(() => create([{ start: 0, end: Math.min(30, src.duration) }])) }, 'Вырезать вручную'), src.clips.length ? h('button', { class: 'quiet', onclick: () => { src.showMoments = false; open(clip || src.clips[0]); } }, 'К роликам') : null];
   }
   function clipList() {
     if (src.showMoments) return momentList();
     const todo = src.clips.filter(c => ['draft', 'error'].includes(c.status));
-    return [h('h2', {}, 'Ролики'),
+    return [h('h2', {}, src.story ? 'История' : 'Ролики'),
       h('div', { class: 'items' }, src.clips.map(c => h('button', { class: 'item clip' + (c === clip ? ' on' : ''), onclick: () => open(c) },
         h('span', {}, h('b', {}, c.title), h('small', {}, `${time(c.start)} – ${time(c.end)}`)), h('span', { class: 'st ' + c.status }, NAMES[c.status])))),
       h('button', { class: 'main', disabled: !todo.length, onclick: act(async () => { await render(todo.map(c => c.id)); }) }, todo.length ? `Собрать ${plural(todo.length, 'ролик', 'ролика', 'роликов')}` : 'Все ролики собраны'),
       src.clips.some(c => c.status === 'done') ? h('a', { class: 'btn', href: '#/publish' }, 'К публикации') : null,
-      h('button', { class: 'quiet', onclick: () => { src.showMoments = true; picked = new Set(); list(); } }, 'Добавить моменты')];
+      src.story ? h('button', { onclick: act(rebuild) }, 'Изменить историю') : src.clips.length > 1 && h('button', { onclick: () => build() }, 'Склеить в историю'),
+      !src.story && h('button', { class: 'quiet', onclick: () => { src.showMoments = true; picked = new Set(); list(); } }, 'Добавить моменты')];
   }
   async function create(moments) {
     const base = clip ? { settings: clip.settings } : templates.length ? { settings: templates.at(-1).settings } : {};
-    const made = await api('POST', `/api/sources/${id}/clips`, { moments, ...base });
+    const made = await api('POST', `/api/sources/${id}/clips`, { moments: moments.map(m => ({ start: m.start, end: m.end, card: m.card })), ...base });
     src.clips.push(...made); src.showMoments = false;
     await open(src.clips.find(c => c.id === made[0].id));
   }
@@ -204,6 +254,7 @@ export async function editor(root, id, meta, clipId) {
         h('div', { class: 'row' },
           h('button', { class: 'main', disabled: busy, onclick: act(() => render([clip.id])) }, busy ? 'Собирается' : s === 'done' ? 'Собрать заново' : 'Собрать ролик'),
           s === 'done' ? h('a', { class: 'btn', href: `/media/clip/${clip.id}/download` }, 'Скачать') : null,
+          s === 'done' && clip.clean ? h('a', { class: 'btn', href: `/media/clip/${clip.id}/download?clean=true` }, 'Без мата') : null,
           h('button', { class: 'quiet danger', onclick: act(async () => { if (!confirm(`Удалить «${clip.title}»?`)) return; const c = clip; save.flush(); await api('DELETE', `/api/clips/${c.id}`); src.clips = src.clips.filter(k => k !== c); clip = null; await open(src.clips[0] || null); }) }, 'Удалить')),
         clip.error ? h('p', { class: 'err' }, clip.error) : '');
     }
@@ -226,20 +277,25 @@ export async function editor(root, id, meta, clipId) {
 
   function panel() {
     if (!clip) return;
+    el.trim.hidden = false;
     const s = S(), P = {
-      frame: () => [choice({ blur: 'Размытый фон', crop: 'На весь экран', split: 'Вебка + игра' }, s, 'layout'),
+      frame: () => [choice(LAYOUTS, s, 'layout', () => { if (s.layout === 'fon' && !stage.fon && fons[0]) pickFon(fons[0]); }),
         s.layout === 'blur' && range('Приближение', s, 'zoom', 1, Math.max(1.05, src.width / src.height * 16 / 9), .01, v => '×' + v.toFixed(2)),
-        (s.layout !== 'blur' || s.zoom > 1) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
-        s.layout === 'split' && [h('p', { class: 'mute' }, 'Обведи вебку на кадре:'), facePicker(), range('Высота вебки', s.split, 'ratio', .2, .6, .01, pct)],
-        range('Скорость', s, 'speed', .75, 2, .05, v => '×' + v.toFixed(2), () => { seek.max = stage.length; trim(); }),
+        s.layout === 'fon' && fonPanel(s.fon),
+        ['split', 'fon', 'cam'].includes(s.layout) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true)],
+        ['split', 'fon'].includes(s.layout) && [range('Высота вебки', s.split, 'ratio', .2, .7, .01, pct), choice({ top: 'Вебка сверху', bottom: 'Вебка снизу' }, s.split, 'pos')],
+        (s.layout === 'crop' || s.layout === 'split' || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
+        !src.story && h('details', { open: s.ads.length > 0 }, h('summary', {}, s.ads.length ? `Чужая реклама закрыта: ${s.ads.length}` : 'Закрыть чужую рекламу'),
+          h('p', { class: 'mute' }, 'Обведи баннеры, которые висят на записи: в ролике они будут размыты.'), rects(s.ads, false),
+          s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
+        range('Скорость', s, 'speed', .75, 2, .05, v => '×' + v.toFixed(2), () => { trim(); }),
         range('Громкость исходника', s, 'volume', 0, 2, .05, pct),
+        toggle('Выровнять громкость ролика', s, 'loud'),
         h('div', { class: 'field' }, h('span', {}, 'Кадров в секунду'), choice({ 30: '30', 60: '60' }, s, 'fps')),
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: stage.guides, onchange: e => { stage.guides = e.target.checked; } }), 'Показывать, где кнопки соцсети закроют кадр')],
       banner: () => bannerPanel(s.banner),
       captions: () => captionsPanel(s.captions),
-      hook: () => [h('label', { class: 'field' }, h('span', {}, 'Текст, который цепляет в первые секунды'),
-        h('textarea', { rows: 3, value: s.hook.text, placeholder: 'Он не ожидал такого дропа', oninput: e => { s.hook.text = e.target.value; touched(); } })),
-        ...textStyle(s.hook), range('Сколько секунд держать', s.hook, 'dur', 0, 20, .5, v => v ? v + ' сек' : 'весь ролик')],
+      hook: hookPanel,
       style: stylePanel,
     };
     fill(el.panel, profileRow(), ...P[tab]().flat(9).filter(Boolean));
@@ -250,15 +306,20 @@ export async function editor(root, id, meta, clipId) {
     return h('div', { class: 'profile' }, h('label', { class: 'field' }, h('span', {}, 'Для кого ролик'),
       h('select', { onchange: e => applyProfile(meta.profiles.find(x => x.id === e.target.value)) }, h('option', { value: '' }, 'Без заказчика'),
         meta.profiles.map(x => h('option', { value: x.id, selected: x.id === s_profile() }, x.name)))),
-      p && h('p', { class: 'mute' }, `${p.rate}. ${p.note} Связь: ${p.contact}. Условия на ${p.checked}, перед стартом сверь.`));
+      p && h('p', { class: 'mute' }, [p.rate, p.note, p.contact && `Связь: ${p.contact}`, p.case && 'Сайт с кейсами: TikTok такую рекламу запрещает, аккаунт могут снести'].filter(Boolean).map(t => t.replace(/\.$/, '')).join('. ') + '.'), p && h('p', { class: 'mute' }, p.checked ? `Правила сверены ${p.checked}. ` : `Правила ещё не сверяли (${p.source}). `, h('a', { href: '#/clients' }, 'Карточка заказчика')));
   }
   const s_profile = () => clip.settings.profile;
   function applyProfile(p) {
     const s = S(), b = s.banner;
+    if (p?.game_share && s.layout !== 'crop') { s.layout = 'split'; s.split.ratio = Math.min(s.split.ratio, Math.floor((1 - p.game_share) * 100) / 100); }
     s.profile = p?.id || null;
     if (p) {
       if (p.no_banner) { b.id = null; stage.setBanner(null); }
-      if (p.mode) { b.mode = p.mode; b.dur = p.dur || 0; }
+      if (p.mode) {
+        b.where = p.mode === 'early' ? 'early' : 'middle';
+        if (!(b.mode === 'pause' && ['middle', 'early'].includes(p.mode))) b.mode = p.mode; // стоп-кадр этим правилам тоже подходит
+        b.dur = p.dur || 0;
+      }
       if (p.chroma) b.chroma = true;
       if (p.sound) { b.sound = true; b.volume = Math.max(b.volume, 1); }
       if (p.max_speed) s.speed = Math.min(s.speed, p.max_speed);
@@ -271,10 +332,17 @@ export async function editor(root, id, meta, clipId) {
     if (!n || !p) return;
     let w = b.w;
     if (p.min_width) w = Math.max(w, 1);
-    if (p.min_area) w = Math.max(w, Math.min(1, Math.ceil(Math.sqrt(p.min_area / (9 / 16 * n.height / n.width)) * 100) / 100));
+    if (p.native_min) w = Math.max(w, Math.min(1, n.width / 1080));
+    if (p.min_area) w = Math.max(w, Math.min(1, Math.ceil(Math.sqrt(p.min_area / (checks.solid || 1) / (9 / 16 * n.height / n.width)) * 100) / 100));
     if (w !== b.w || b.x < 0 || b.x + w > 1) { b.w = Math.min(1, w); b.x = Math.round((1 - b.w) / 2 * 1000) / 1000; }
     const tall = b.w * 9 / 16 * n.height / n.width;
     b.y = Math.max(0, Math.min(b.y, 1 - tall));
+    if (p.clear_icons) { // уводим из-под кнопок: левее и выше подписи
+      const [top, low, side] = p.platforms.map(k => meta.safe[k]).reduce((a, z) => a.map((v, i) => Math.max(v, z[i])));
+      b.w = Math.min(b.w, 1 - side); b.x = Math.max(0, Math.min(b.x, 1 - side - b.w));
+      const hh = b.w * 9 / 16 * n.height / n.width;
+      b.y = Math.round(Math.max(top + .005, Math.min(b.y, 1 - low - .005 - hh)) * 1000) / 1000;
+    }
   }
 
   function bannerPanel(b) {
@@ -291,9 +359,11 @@ export async function editor(root, id, meta, clipId) {
     cur ? [h('p', { class: 'mute' }, 'Двигай баннер прямо в кадре, тяни за угол, чтобы изменить размер.'),
       range('Ширина', b, 'w', .1, 1.2, .01, pct),
       h('div', { class: 'field' }, h('span', {}, 'Когда показывать'), choice(MODES, b, 'mode')),
-      b.mode === 'once' && range('С какой секунды', b, 'at', 0, Math.max(1, Math.floor(stage.length)), .5, v => v + ' сек'),
+      b.mode === 'pause' && [h('p', { class: 'mute' }, 'Ролик замрёт, баннер проиграется целиком, потом ролик продолжится. Так баннер заметнее всего.'), toggle('Найти место самому: на стыке или в паузе речи', b, 'auto', panel),
+        b.auto && choice({ middle: 'В середине', early: 'В начале' }, b, 'where'), h('div', { class: 'field' }, h('span', {}, 'Что со стоп-кадром'), choice(STOPS, b, 'stop'))],
+      (b.mode === 'once' || (b.mode === 'pause' && !b.auto)) && range('С какой секунды', b, 'at', 0, Math.max(1, Math.floor(stage.base)), .5, v => v + ' сек'),
       b.mode !== 'full' && range('Сколько секунд', b, 'dur', 0, 20, .5, v => v ? v + ' сек' : cur.duration ? `как в файле, ${cur.duration.toFixed(1)}` : '5 сек'),
-      cur.has_audio ? [toggle('Звук баннера', b, 'sound', panel), b.sound && range('Громкость баннера', b, 'volume', .1, 2, .05, pct), b.sound && toggle('Приглушать исходник, пока звучит баннер', b, 'duck')] : null,
+      cur.has_audio ? [toggle('Звук баннера', b, 'sound', panel), b.sound && range('Громкость баннера', b, 'volume', .1, 2, .05, pct), b.sound && b.mode !== 'pause' && toggle('Приглушать исходник, пока звучит баннер', b, 'duck')] : null,
       toggle('Вырезать однотонный фон', b, 'chroma', panel), b.chroma && color('Цвет фона', b, 'chroma_color'),
       range('Непрозрачность', b, 'opacity', .2, 1, .05, pct), b.mode !== 'full' && toggle('Плавное появление', b, 'fade')] : h('p', { class: 'mute' }, 'Выбери баннер или загрузи свой: картинку, GIF или видео.')];
   }
@@ -301,7 +371,7 @@ export async function editor(root, id, meta, clipId) {
   const textStyle = o => [
     h('div', { class: 'field' }, h('span', {}, 'Шрифт'), choice(Object.fromEntries(Object.entries(FONTS).map(([k, f]) => [k, f.name])), o, 'font')),
     range('Размер', o, 'size', 50, 220, 2, v => v),
-    h('div', { class: 'row' }, color('Текст', o, 'color'), o.style === 'box' && color('Плашка', o, 'box_color'), o.style === 'karaoke' && color('Текущее слово', o, 'accent')),
+    h('div', { class: 'row' }, color('Текст', o, 'color'), o.style === 'box' && color('Плашка', o, 'box_color'), (o.style === 'karaoke' || o === S().hook) && color(o === S().hook ? 'Главное слово' : 'Текущее слово', o, 'accent')),
     h('div', { class: 'field' }, h('span', {}, 'Вид'), choice(o === S().captions ? { karaoke: 'Подсветка слова', bold: 'С обводкой', box: 'На плашке' } : { box: 'На плашке', bold: 'С обводкой' }, o, 'style'))];
 
   function captionsPanel(o) {
@@ -312,53 +382,114 @@ export async function editor(root, id, meta, clipId) {
       st !== 'running' && h('button', { class: 'main', onclick: act(async () => { await api('POST', `/api/sources/${id}/transcribe`); src.transcript = 'running'; dispatchEvent(new Event('jobs')); panel(); }) }, 'Распознать речь')];
     const inputs = [];
     const send = act(async () => { await save.flush(); stage.chunks = await api('PUT', `/api/clips/${clip.id}/captions`, { texts: inputs.map(i => i.value) }); clip.settings.captions.chunks = stage.chunks; clip.status = 'draft'; bar(); });
-    return [toggle('Показывать субтитры', o, 'on', panel), o.on && [...textStyle(o), toggle('Заглавными буквами', o, 'upper'),
+    const mat = S().mat;
+    return [toggle('Показывать субтитры', o, 'on', panel), toggle('Закрывать мат звёздочками', mat, 'mask'),
+      h('div', { class: 'field' }, h('span', {}, 'Запикивать мат в звуке'), choice({ youtube: 'Отдельная версия для YouTube', always: 'Всегда', off: 'Нет' }, mat, 'clean')), o.on && [...textStyle(o), toggle('Заглавными буквами', o, 'upper'),
       h('div', { class: 'field' }, h('span', {}, 'Текст: поправь ошибки, пустую строку не покажем')),
-      stage.chunks.length ? h('div', { class: 'lines' }, stage.chunks.map(c => { const i = h('input', { value: c.text, onfocus: () => { video.pause(); stage.seek((c.s - clip.start) / stage.speed + .05); }, onchange: send }); inputs.push(i); return h('label', {}, h('small', {}, time(Math.max(0, (c.s - clip.start) / stage.speed), true)), i); }))
+      stage.chunks.length ? h('div', { class: 'lines' }, stage.chunks.map(c => { const i = h('input', { value: c.text, onfocus: () => { stage.stop(); stage.seekSource(c.s + .05); }, onchange: send }); inputs.push(i); return h('label', {}, h('small', {}, time(Math.max(0, (c.s - clip.start) / stage.speed), true)), i); }))
         : h('p', { class: 'mute' }, 'В этом куске речи не нашлось.'),
       clip.settings.captions.chunks && h('button', { class: 'quiet', onclick: act(async () => { stage.chunks = await api('PUT', `/api/clips/${clip.id}/captions`, { texts: null }); clip.settings.captions.chunks = null; panel(); }) }, 'Вернуть как распознано')]];
   }
 
   function stylePanel() {
     const name = h('input', { placeholder: 'CS2 + TopSkin', 'aria-label': 'Название шаблона' });
-    return [h('p', { class: 'mute' }, 'Оформление переносится целиком: кадр, баннер, субтитры, заказчик. Тексты у каждого ролика остаются свои.'),
+    return [h('div', { class: 'looks' }, LOOKS.map(l => h('button', { class: 'idea', onclick: () => { if (l.needs === 'fon' && !fons.length) return toast('Сначала нарисуй или загрузи фон в разделе «Материалы»', true); wear(merge(S(), l.set)); } }, l.name, h('small', {}, l.hint)))),
+      h('button', { onclick: () => wear(shuffle(S())) }, 'Другие цвета и шрифт'),
+      h('p', { class: 'mute' }, 'Шаблон запоминает всё оформление: кадр, баннер, субтитры, заказчика. Тексты у каждого ролика остаются свои.'),
       src.clips.length > 1 && h('button', { onclick: act(async () => { await save.flush(); const r = await api('POST', `/api/clips/${clip.id}/apply-style`); await refresh(); toast(`Оформление перенесено: ${plural(r.count, 'ролик', 'ролика', 'роликов')}`); }) }, 'Применить ко всем роликам этого видео'),
       h('div', { class: 'row' }, name, h('button', { onclick: act(async () => { if (!name.value.trim()) throw new Error('Дай шаблону название'); templates.push(await api('POST', '/api/templates', { name: name.value, settings: S() })); panel(); toast('Шаблон сохранён'); }) }, 'Сохранить')),
       templates.map(t => h('div', { class: 'tpl' }, h('b', {}, t.name),
-        h('button', { onclick: () => { const own = S(); clip.settings = structuredClone(t.settings); clip.settings.captions.chunks = own.captions.chunks; clip.settings.hook.text = own.hook.text; stage.s = clip.settings; stage.setBanner(banners.find(b => b.id === clip.settings.banner.id) || null); if (!stage.banner) clip.settings.banner.id = null; safeZone(); seek.max = stage.length; touched(); panel(); } }, 'Применить'),
+        h('button', { onclick: () => wear(merge(meta.defaults, t.settings)) }, 'Применить'),
         h('button', { class: 'quiet danger', onclick: act(async () => { await api('DELETE', `/api/templates/${t.id}`); templates = templates.filter(x => x !== t); panel(); }) }, 'Удалить')))];
   }
 
-  function facePicker() {
-    const f = S().split.face, box = h('div', { class: 'face-box' }), wrap = h('div', { class: 'face', style: `aspect-ratio:${src.width}/${src.height}` }, h('img', { src: `/media/poster/${id}`, alt: '', draggable: false }), box);
-    const show = () => { box.style.cssText = `left:${f[0] * 100}%;top:${f[1] * 100}%;width:${f[2] * 100}%;height:${f[3] * 100}%`; };
-    let from = null;
-    const at = e => { const r = wrap.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; };
-    wrap.addEventListener('pointerdown', e => { from = at(e); wrap.setPointerCapture(e.pointerId); });
-    wrap.addEventListener('pointermove', e => { if (!from) return; const [x, y] = at(e); const w = Math.abs(x - from[0]), hh = Math.abs(y - from[1]); if (w < .05 || hh < .05) return; f.splice(0, 4, Math.min(x, from[0]), Math.min(y, from[1]), w, hh); show(); touched(); });
-    for (const n of ['pointerup', 'pointercancel']) wrap.addEventListener(n, () => { from = null; });
+  function hookPanel() {
+    const o = S().hook, area = h('textarea', { rows: 3, value: o.text, placeholder: 'Он не ожидал *такого дропа*', oninput: e => { o.text = e.target.value; touched(); } });
+    const ideas = h('div', { class: 'ideas' });
+    return [h('label', { class: 'field' }, h('span', {}, 'Надпись, которая за секунду объясняет, что происходит'), area),
+      h('p', { class: 'mute' }, 'Главное слово возьми в *звёздочки*, оно будет цветным.'),
+      src.transcript === 'ready' && h('button', { onclick: act(async () => {
+        const c = clip, x = await api('POST', `/api/clips/${c.id}/ideas`);
+        if (c !== clip) return;
+        fill(ideas, x.variants.map(v => h('button', { class: 'idea', onclick: () => { o.text = area.value = v.text; touched(); } }, v.text.replaceAll('*', ''), h('small', { class: v.ok ? '' : 'warnt' }, v.ok ? `В речи: «${v.proof}»` : 'Проверь сам: этого нет в речи'))),
+          h('button', { class: 'idea', onclick: act(async () => { c.description = [x.caption, x.hashtags.join(' ')].filter(Boolean).join('\n\n'); await api('PATCH', `/api/clips/${c.id}`, { description: c.description }); toast('Описание сохранено, оно ждёт на странице публикации'); }) }, 'Взять описание для поста', h('small', {}, `${x.caption} ${x.hashtags.join(' ')}`)));
+      }) }, 'Придумать с Claude'), ideas,
+      ...textStyle(o), range('Сколько секунд держать', o, 'dur', 0, 20, .5, v => v ? v + ' сек' : 'весь ролик')];
+  }
+
+  function pickFon(f, start) {
+    const o = S().fon;
+    o.id = f?.id || null; o.start = start ?? Math.floor(Math.random() * Math.max(1, (f?.duration || 1) - stage.base));
+    if (o.start < 0) o.start = 0;
+    stage.setFon(f); touched();
+  }
+  function fonPanel(o) {
+    if (!fons.length) return h('p', {}, 'Фонов пока нет. ', h('a', { href: '#/banners' }, 'Нарисовать или загрузить'), ' можно в разделе «Материалы».');
+    return [h('div', { class: 'shelf' }, fons.map(f => h('button', { 'aria-pressed': String(f.id === o.id), title: f.name, onclick: () => { pickFon(f); panel(); } }, h('img', { src: `/media/fon/${f.id}?poster=true`, alt: f.name })))),
+      stage.fon && h('button', { onclick: () => pickFon(stage.fon) }, 'Другой кусок этого фона'),
+      range('Место под надпись', o, 'room', 0, 300, 10, v => v ? `${Math.round(v / 19.2)}%` : 'нет')];
+  }
+
+  function rects(list, single) { // рамки на кадре записи; single — одна, новая заменяет старую
+    const shot = h('canvas', { width: 480, height: Math.round(480 * src.height / src.width) }), boxes = h('div', {}), wrap = h('div', { class: 'face', style: `aspect-ratio:${src.width}/${src.height}` }, shot, boxes);
+    const x = shot.getContext('2d');
+    if (video.readyState >= 2) x.drawImage(video, 0, 0, shot.width, shot.height);
+    else { const im = new Image(); im.onload = () => x.drawImage(im, 0, 0, shot.width, shot.height); im.src = `/media/poster/${id}`; }
+    const show = () => fill(boxes, list.map(f => h('div', { class: 'face-box' + (single ? '' : ' ad'), style: `left:${f[0] * 100}%;top:${f[1] * 100}%;width:${f[2] * 100}%;height:${f[3] * 100}%` })));
+    let from = null, cur = null;
+    const at = e => { const b = wrap.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - b.left) / b.width)), Math.min(1, Math.max(0, (e.clientY - b.top) / b.height))]; };
+    wrap.addEventListener('pointerdown', e => { from = at(e); cur = single ? list[0] : null; wrap.setPointerCapture(e.pointerId); });
+    wrap.addEventListener('pointermove', e => {
+      if (!from) return;
+      const [px, py] = at(e), w = Math.abs(px - from[0]), hh = Math.abs(py - from[1]), min = single ? .05 : .015;
+      if (w < min || hh < min) return;
+      if (!cur) { if (list.length >= 8) return; cur = [0, 0, 0, 0]; list.push(cur); }
+      cur.splice(0, 4, Math.min(px, from[0]), Math.min(py, from[1]), w, hh); show(); touched();
+    });
+    for (const n of ['pointerup', 'pointercancel']) wrap.addEventListener(n, () => { const added = !single && cur; from = cur = null; if (added) panel(); });
     show();
     return wrap;
   }
 
+  function wear(next) { // надеть готовое оформление, оставив свои тексты
+    const own = S();
+    next.captions.chunks = own.captions.chunks; next.hook.text = own.hook.text;
+    clip.settings = next; stage.s = next;
+    stage.setBanner(banners.find(b => b.id === next.banner.id) || null); if (!stage.banner) next.banner.id = null;
+    if (next.layout === 'fon' && !next.fon.id && fons[0]) next.fon.id = fons[0].id;
+    stage.setFon(fons.find(f => f.id === next.fon.id) || null); if (!stage.fon) next.fon.id = null;
+    if (next.captions.on && src.transcript !== 'ready') next.captions.on = false;
+    safeZone(); touched();
+    if (['split', 'fon', 'cam'].includes(next.layout) && blankFace(next.split.face)) { tab = 'frame'; tabs(); toast('Теперь обведи вебку на кадре справа'); } else panel();
+  }
+
+  const blankFace = f => String(f) === String(meta.defaults.split.face);
   function showChecks() { // выполненное сворачиваем в счётчик, на виду только то, что надо исправить
-    const all = checks.checks, hard = all.filter(c => c.ok !== null), done = hard.filter(c => c.ok).length, left = all.filter(c => !c.ok);
+    const all = [...checks.checks];
+    if (clip && ['split', 'fon', 'cam'].includes(S().layout) && blankFace(S().split.face)) all.push({ ok: false, text: 'Обведи вебку во вкладке «Кадр»' });
+    const hard = all.filter(c => c.ok !== null), done = hard.filter(c => c.ok).length, left = all.filter(c => !c.ok);
     const p = profile();
     fill(el.checks, hard.length || left.length ? [
       hard.length ? h('h3', { class: done === hard.length ? 'good' : '' }, `${p?.name || 'Проверка'}: ${done === hard.length ? 'условия выполнены' : `выполнено ${done} из ${hard.length}`}`) : null,
-      left.length ? h('ul', {}, left.sort((a, b) => (a.ok === null) - (b.ok === null)).map(c => h('li', { class: c.ok === null ? 'look' : 'no' }, c.text))) : null] : []);
+      left.length ? h('ul', {}, left.sort((a, b) => (a.ok === null) - (b.ok === null)).map(c => h('li', { class: c.ok === null ? 'look' : 'no' }, c.text))) : null,
+      p && stage.banner && left.some(c => c.ok === false && /Площадь|Ширина|кнопки|обрезан/.test(c.text)) ? h('button', { onclick: () => { fit(p); touched(); if (tab === 'banner') panel(); } }, 'Подогнать баннер') : null] : []);
   }
 
   async function refresh() { // после фоновых задач
     const fresh = await api('GET', `/api/sources/${id}`);
     const cap = src.transcript !== fresh.transcript;
-    for (const c of fresh.clips) { const mine = src.clips.find(k => k.id === c.id); if (mine) Object.assign(mine, { status: c.status, error: c.error, ...(mine === clip ? {} : { settings: c.settings }) }); else src.clips.push(c); }
+    for (const c of fresh.clips) { const mine = src.clips.find(k => k.id === c.id); if (mine) Object.assign(mine, { status: c.status, error: c.error, clean: c.clean, ...(mine === clip ? {} : { settings: c.settings }) }); else src.clips.push(c); }
+    const judged = src.judging && !fresh.judging;
+    src.judging = fresh.judging; src.judge_error = fresh.judge_error; src.chat = fresh.chat;
+    if (judged) { src.moments = fresh.moments; picked = new Set(src.moments.flatMap((m, i) => m.score >= 60 && !m.reject ? [i] : [])); if (!fresh.judge_error) toast('Claude оценил моменты: отмечены те, где 60 баллов и больше'); drawTape(); }
     if (!src.clips.length && cap) { src.moments = fresh.moments; picked = new Set(src.moments.map((_, i) => i)); }
     src.transcript = fresh.transcript; src.transcript_error = fresh.transcript_error;
     list(); bar(); lock();
     if (cap && clip) { stage.chunks = await api('GET', `/api/clips/${clip.id}/captions`); if (tab === 'captions') panel(); }
     if (cap && !clip) list();
   }
+
+  async function reload() { const f = await api('GET', `/api/sources/${id}`); src.moments = f.moments; src.chat = f.chat; picked = new Set(src.moments.map((_, i) => i)); list(); drawTape(); }
 
   await open(src.clips.find(c => c.id === clipId) || src.clips[0] || null);
   drawTape();

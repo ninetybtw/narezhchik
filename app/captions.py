@@ -1,4 +1,8 @@
 """Субтитры: разбивка слов на короткие строки и файл ASS для ffmpeg."""
+import re
+
+from . import overlays
+
 FONTS = {  # id: (семейство внутри файла шрифта, файл)
     "montserrat": ("Montserrat ExtraBold", "Montserrat-ExtraBold.ttf"),
     "rubik": ("Rubik", "Rubik-Bold.ttf"),
@@ -35,18 +39,45 @@ def retext(chunk: dict, text: str) -> dict:
     return {"s": chunk["s"], "e": chunk["e"], "text": " ".join(parts), "words": words}
 
 
-def for_clip(chunks: list[dict], start: float, end: float, speed: float) -> list[dict]:
-    """Время исходника → время готового ролика."""
+def split_pause(s: float, e: float, pause) -> list[tuple[float, float]]:
+    """Отрезок ролика → отрезки с учётом баннера-паузы: на ней текста нет, после неё всё сдвинуто."""
+    if not pause:
+        return [(s, e)]
+    at, d = pause
+    out = [(s, min(e, at))] if s < at else []
+    if e > at:
+        out.append((max(s, at) + d, e + d))
+    return [(a, b) for a, b in out if b - a > 0.01]
+
+
+def for_clip(chunks: list[dict], start: float, end: float, speed: float, pause=None, hide=None) -> list[dict]:
+    """Время исходника → время готового ролика. hide закрывает отдельные слова (мат)."""
     out = []
     for c in chunks:
         if c["e"] <= start or c["s"] >= end or not c["text"]:
             continue
         t = lambda x: max(0.0, (min(x, end) - start) / speed)  # noqa: E731
-        out.append({"s": t(c["s"]), "e": t(c["e"]), "words": [{"s": t(w["s"]), "w": w["w"]} for w in c["words"]]})
+        out.append({"s": t(c["s"]), "e": t(c["e"]),
+                    "words": [{"s": t(w["s"]), "w": hide(w["w"]) if hide else w["w"]} for w in c["words"]]})
     for a, b in zip(out, out[1:]):  # не мигаем в коротких паузах и не накладываемся
         if b["s"] - a["e"] < 0.35:
             a["e"] = b["s"]
-    return out
+    if not pause:
+        return out
+    at, d = pause
+    cut = []
+    for c in out:
+        for s, e in split_pause(c["s"], c["e"], pause):
+            late = s >= at
+            words = [{**w, "s": max(s, w["s"] + (d if late else 0))} for w in c["words"] if (w["s"] >= at) == late]
+            if words:
+                cut.append({"s": s, "e": e, "words": words})
+    return cut
+
+
+def accents(text: str) -> list[tuple[str, bool]]:
+    """«слил *лям* за стрим» → [(«слил », нет), («лям», да), («за стрим», нет)]"""
+    return [(p, i % 2 == 1) for i, p in enumerate(re.split(r"\*([^*\n]+)\*", text)) if p]
 
 
 def _time(t: float) -> str:
@@ -65,7 +96,7 @@ def _safe(text: str) -> str:
     return text.replace("\\", "⧵").replace("{", "(").replace("}", ")").replace("\n", "\\N").replace("\r", "")
 
 
-def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float) -> str:
+def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float, pause=None, events: list[dict] = ()) -> str:
     def style(name: str, s: dict) -> str:
         family = FONTS.get(s.get("font"), FONTS["montserrat"])[0]
         size = int(s.get("size", 112))
@@ -80,7 +111,7 @@ def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float) -> s
            "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
-           "MarginR, MarginV, Encoding", style("Cap", cap), style("Hook", hook), "", "[Events]",
+           "MarginR, MarginV, Encoding", style("Cap", cap), style("Hook", hook), *overlays.ass_styles(), "", "[Events]",
            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
 
     def add(layer, s, e, name, y, text):
@@ -103,5 +134,10 @@ def ass(caption_chunks: list[dict], cap: dict, hook: dict, duration: float) -> s
                 add(1, s, e, "Cap", y, line)
     if (hook.get("text") or "").strip():
         end = min(duration, float(hook.get("dur") or 0) or duration)
-        add(2, 0, end, "Hook", float(hook.get("y", 0.14)), _safe(hook["text"].strip()))
+        main, accent = _color(hook.get("color", "#FFFFFF")), _color(hook.get("accent", "#FFE14D"))
+        # цвет переключаем только на границах *главного слова*, иначе плашка рвётся на куски
+        text = "".join(f"{{\\1c{accent}&}}{_safe(t)}{{\\1c{main}&}}" if hit else _safe(t) for t, hit in accents(hook["text"].strip()))
+        for s, e in split_pause(0, end, pause):
+            add(2, s, e, "Hook", float(hook.get("y", 0.14)), text)
+    out += overlays.ass_events(events, _time, _safe)
     return "\n".join(out) + "\n"

@@ -11,29 +11,36 @@ Object.assign(FONTS.rubik, { k: 0.6527, a: 0.6958 });
 Object.assign(FONTS.unbounded, { k: 0.646, a: 0.8152 });
 export const fontsReady = Promise.all(Object.values(FONTS).map(f => document.fonts.load(f.css.replace('{}', 40), 'Аa')));
 
+const mask = w => w.replace(/^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su, (_, a, c, b) => a + ((c = [...c]).length > 2 ? c[0] + '*'.repeat(c.length - 2) + c.at(-1) : '**') + b);
+
 export class Stage {
-  constructor(canvas, video, { onChange, onTime, safe }) {
-    Object.assign(this, { canvas, video, onChange, onTime, safe, guides: true, chunks: [], windows: [], banner: null, drag: null });
+  constructor(canvas, video, { onChange, onTime, safe, styles, key }) {
+    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [],
+      banner: null, fon: null, drag: null, playing: false, now: 0 });
     this.ctx = canvas.getContext('2d');
     canvas.width = 540; canvas.height = 960;
     this.tiny = new OffscreenCanvas(27, 48);
-    this.key = new OffscreenCanvas(8, 8);
+    this.small = new OffscreenCanvas(54, 96);
+    this.keybox = new OffscreenCanvas(8, 8);
+    this.flat = new OffscreenCanvas(8, 8);
     canvas.addEventListener('pointerdown', e => this.down(e));
     canvas.addEventListener('pointermove', e => this.move(e));
     for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, () => { this.drag = null; });
     canvas.addEventListener('keydown', e => this.keydown(e));
-    const loop = () => {
+    let last = performance.now();
+    const loop = at => {
       if (!canvas.isConnected && this.seen) return this.destroy();
       this.seen ||= canvas.isConnected;
+      this.tick(Math.min(0.1, (at - last) / 1000)); last = at;
       this.draw();
       this.raf = requestAnimationFrame(loop);
     };
     this.raf = requestAnimationFrame(loop);
   }
 
-  destroy() { cancelAnimationFrame(this.raf); this.video.pause(); this.media?.pause?.(); }
+  destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); }
 
-  setClip(clip) { this.clip = clip; this.s = clip.settings; this.seek(0); }
+  setClip(clip) { this.clip = clip; this.s = clip.settings; this.stop(); this.seek(0); }
 
   setBanner(b) {
     if (this.banner?.id === b?.id) return;
@@ -45,14 +52,55 @@ export class Stage {
     this.media.src = `/media/banner/${b.id}`;
   }
 
+  setFon(f) {
+    if (this.fon?.id === f?.id) return;
+    this.fonVideo?.pause();
+    this.fon = f; this.fonVideo = null;
+    if (!f) return;
+    this.fonVideo = Object.assign(document.createElement('video'), { muted: true, loop: true, playsInline: true, preload: 'auto', src: `/media/fon/${f.id}` });
+  }
+
+  // ---------- время ролика: из-за баннера-паузы оно не совпадает со временем видео ----------
   get speed() { return this.s?.speed || 1; }
-  get length() { return this.clip ? (this.clip.end - this.clip.start) / this.speed : 0; }
-  get t() { return this.clip ? Math.max(0, (this.video.currentTime - this.clip.start) / this.speed) : 0; }
-  seek(t) { this.video.currentTime = this.clip.start + Math.min(Math.max(0, t), this.length - 0.05) * this.speed; }
+  get base() { return this.clip ? (this.clip.end - this.clip.start) / this.speed : 0; }
+  get length() { return this.base + (this.pause ? this.pause[1] : 0); }
+  get t() { return this.now; }
+  get held() { return !!this.pause && this.now >= this.pause[0] && this.now < this.pause[0] + this.pause[1]; }
+  toBase(t) { const p = this.pause; return !p || t <= p[0] ? t : Math.max(p[0], t - p[1]); }
+  setTiming(windows, pause) {
+    const b = this.toBase(this.now), was = this.held;
+    this.windows = windows; this.pause = pause;
+    if (!was) this.now = pause && b > pause[0] ? b + pause[1] : b;
+  }
+  seek(t) {
+    this.now = Math.min(Math.max(0, t), Math.max(0, this.length - 0.05));
+    this.video.currentTime = this.clip.start + this.toBase(this.now) * this.speed;
+    if (this.held) this.video.pause(); else if (this.playing) this.video.play().catch(() => {});
+  }
+  seekSource(src) { const b = (src - this.clip.start) / this.speed; this.seek(this.pause && b > this.pause[0] ? b + this.pause[1] : b); }
+  stop() { this.playing = false; this.video.pause(); }
   toggle() {
-    if (!this.video.paused) return this.video.pause();
-    if (this.t >= this.length - 0.1) this.seek(0);
-    this.video.play().catch(() => {});
+    if (!this.clip) return;
+    if (this.playing) return this.stop();
+    this.playing = true;
+    if (this.now >= this.length - 0.1) this.seek(0);
+    if (!this.held) this.video.play().catch(() => { this.playing = false; });
+  }
+
+  tick(dt) {
+    const { video, clip, pause } = this;
+    if (!clip || !this.playing || video.seeking) return;
+    if (this.held) {
+      this.now += dt;
+      if (this.now < pause[0] + pause[1]) return;
+      this.now = pause[0] + pause[1];
+      video.play().catch(() => {});
+      return;
+    }
+    if (video.currentTime >= clip.end - 0.02 || video.ended) return this.seek(0);
+    const b = Math.max(0, (video.currentTime - clip.start) / this.speed), after = pause && this.now >= pause[0] + pause[1];
+    if (pause && !after && b >= pause[0]) { video.pause(); this.now = pause[0]; return; }
+    this.now = after ? Math.max(pause[0] + pause[1], b + pause[1]) : b;
   }
 
   box() {
@@ -63,72 +111,113 @@ export class Stage {
   draw() {
     const { ctx, video, s } = this;
     if (!s) return;
-    if (!video.paused && this.clip && (video.currentTime >= this.clip.end || video.currentTime < this.clip.start - 0.3)) this.seek(0);
     video.playbackRate = this.speed;
-    const t = this.t;
-    const win = this.banner ? this.windows.find(([a, b]) => t >= a && t <= b) : null;
+    const t = this.now, held = this.held;
+    const win = this.banner ? this.windows.find(([a, b]) => t >= a && t < b) : null;
     this.sync(t, win);
     video.volume = Math.min(1, s.volume) * (win && this.banner.has_audio && s.banner.sound && s.banner.duck ? 0.2 : 1);
 
     ctx.setTransform(this.canvas.width / W, 0, 0, this.canvas.height / H, 0, 0);
-    ctx.fillStyle = '#101613'; ctx.fillRect(0, 0, W, H);
-    if (video.readyState >= 2) this.frame(ctx, video, s);
-    if (this.banner) this.drawBanner(ctx, s.banner, win, t);
-    if (s.captions.on) this.captions(ctx, s.captions, t);
-    if (s.hook.text.trim() && (!s.hook.dur || t <= s.hook.dur)) {
-      const st = s.hook, lines = this.wrap(ctx, st, st.text.trim());
-      this.lines(ctx, st, lines.map(l => [[l, st.color]]));
+    ctx.fillStyle = '#0b0b10'; ctx.fillRect(0, 0, W, H);
+    if (video.readyState >= 2) this.frame(ctx, this.source(s.ads), s);
+    if (held) this.freeze(ctx, s.banner.stop);
+    if (this.banner) this.drawBanner(ctx, s.banner, win);
+    this.textBox = {};
+    if (!held) {
+      const src = this.clip.start + this.toBase(t) * this.speed;
+      const over = this.overlays.filter(o => src >= o.s && src < o.e);
+      if (s.captions.on) this.captions(ctx, s.captions, src, !over.some(o => o.kind === 'card' || o.kind === 'question'));
+      if (s.hook.text.trim() && (!s.hook.dur || this.toBase(t) <= s.hook.dur)) this.hook(ctx, s.hook);
+      for (const o of over) this.overlay(ctx, o);
     }
     if (this.guides) this.drawGuides(ctx);
     if (this.drag) this.snapLines(ctx);
     this.onTime?.(t);
   }
 
+  // Кадр записи, на котором уже закрыта чужая реклама.
+  source(ads) {
+    const v = this.video;
+    if (!ads?.length) return v;
+    const k = Math.min(1, 960 / v.videoWidth), c = this.flat, w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const x = c.getContext('2d'), tc = this.small.getContext('2d');
+    x.drawImage(v, 0, 0, w, h);
+    for (const [ax, ay, aw, ah] of ads) {
+      const tw = Math.max(2, Math.min(54, Math.round(aw * 40))), th = Math.max(2, Math.min(96, Math.round(ah * 24)));
+      tc.drawImage(c, ax * w, ay * h, aw * w, ah * h, 0, 0, tw, th);
+      x.drawImage(this.small, 0, 0, tw, th, ax * w, ay * h, aw * w, ah * h);
+    }
+    return c;
+  }
+
+  freeze(ctx, how) {
+    if (how === 'none') return;
+    if (how === 'blur') {
+      const tc = this.small.getContext('2d');
+      tc.imageSmoothingQuality = 'high'; tc.drawImage(this.canvas, 0, 0, 54, 96);
+      ctx.imageSmoothingQuality = 'high'; ctx.filter = 'blur(8px)'; ctx.drawImage(this.small, 0, 0, W, H); ctx.filter = 'none';
+    }
+    if (how === 'gray') { ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, W, H); ctx.globalCompositeOperation = 'source-over'; }
+    ctx.fillStyle = `rgba(0,0,0,${how === 'dim' ? .4 : .2})`; ctx.fillRect(0, 0, W, H);
+  }
+
   frame(ctx, v, s) {
-    const vw = v.videoWidth, vh = v.videoHeight;
+    const vw = v.videoWidth || v.width, vh = v.videoHeight || v.height;
     const cover = (sx, sy, sw, sh, dx, dy, dw, dh, cx) => {
       const k = Math.max(dw / sw, dh / sh), cw = dw / k, ch = dh / k;
       ctx.drawImage(v, sx + (sw - cw) * cx, sy + (sh - ch) / 2, cw, ch, dx, dy, dw, dh);
     };
     if (s.layout === 'crop') return cover(0, 0, vw, vh, 0, 0, W, H, s.crop_x);
-    if (s.layout === 'split') {
-      const [x, y, w, h] = s.split.face, top = Math.round(H * s.split.ratio / 2) * 2;
-      cover(x * vw, y * vh, w * vw, h * vh, 0, 0, W, top, 0.5);
-      return cover(0, 0, vw, vh, 0, top, W, H - top, s.crop_x);
+    const [x, y, w, h] = s.split.face, face = (dy, dh) => cover(x * vw, y * vh, w * vw, h * vh, 0, dy, W, dh, 0.5);
+    if (s.layout === 'cam') return face(0, H);
+    if (s.layout === 'split' || s.layout === 'fon') {
+      const top = Math.round(H * s.split.ratio / 2) * 2, low = s.split.pos === 'bottom', at = low ? 0 : top;
+      face(low ? H - top : 0, top);
+      if (s.layout === 'split') return cover(0, 0, vw, vh, 0, at, W, H - top, s.crop_x);
+      const f = this.fonVideo, room = Math.floor(s.fon.room / 2) * 2, free = H - top - room, y0 = at + (low ? 0 : room);
+      if (!f || f.readyState < 2) return;
+      const fw = f.videoWidth, fh = f.videoHeight, k = (this.fon.kind === 'gen' ? Math.min : Math.max)(W / fw, free / fh);
+      ctx.save(); ctx.beginPath(); ctx.rect(0, y0, W, free); ctx.clip();
+      ctx.drawImage(f, (W - fw * k) / 2, y0 + (free - fh * k) / 2, fw * k, fh * k);
+      return ctx.restore();
     }
     const tc = this.tiny.getContext('2d'), k = Math.max(27 / vw, 48 / vh);
     tc.drawImage(v, (27 - vw * k) / 2, (48 - vh * k) / 2, vw * k, vh * k);
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(this.tiny, 0, 0, W, H);
+    ctx.filter = 'blur(14px)'; ctx.drawImage(this.tiny, -30, -30, W + 60, H + 60); ctx.filter = 'none';
     ctx.fillStyle = 'rgba(0,0,0,.22)'; ctx.fillRect(0, 0, W, H);
     const fit = Math.min(W / vw, H / vh) * s.zoom, fw = vw * fit, fh = vh * fit;
     ctx.drawImage(v, fw > W ? (W - fw) * s.crop_x : (W - fw) / 2, (H - fh) / 2, fw, fh);
   }
 
-  sync(t, win) {
-    const m = this.media;
-    if (!(m instanceof HTMLVideoElement) || !m.duration) return;
-    if (!win) { if (!m.paused) m.pause(); return; }
-    const want = (t - win[0]) % m.duration;
-    m.volume = this.s.banner.sound ? Math.min(1, this.s.banner.volume) : 0;
-    if (this.video.paused) { m.pause(); if (Math.abs(m.currentTime - want) > 0.08 && !m.seeking) m.currentTime = want; }
-    else {
-      if (Math.abs(m.currentTime - want) > 0.4 && !m.seeking) m.currentTime = want;
-      if (m.paused) m.play().catch(() => {});
-    }
+  follow(m, want, run) { // второй ролик идёт в ногу с основным
+    if (!run) { if (!m.paused) m.pause(); if (Math.abs(m.currentTime - want) > 0.08 && !m.seeking) m.currentTime = want; return; }
+    if (Math.abs(m.currentTime - want) > 0.4 && !m.seeking) m.currentTime = want;
+    if (m.paused) m.play().catch(() => {});
   }
 
-  drawBanner(ctx, b, win, t) {
+  sync(t, win) {
+    const f = this.fonVideo, m = this.media;
+    if (f?.duration && this.s.layout === 'fon') this.follow(f, (this.s.fon.start + this.toBase(t)) % f.duration, this.playing && !this.held);
+    else if (f && !f.paused) f.pause();
+    if (!(m instanceof HTMLVideoElement) || !m.duration) return;
+    if (!win) { if (!m.paused) m.pause(); return; }
+    m.volume = this.s.banner.sound ? Math.min(1, this.s.banner.volume) : 0;
+    this.follow(m, (t - win[0]) % m.duration, this.playing);
+  }
+
+  drawBanner(ctx, b, win) {
     const m = this.media, r = this.box();
     const ready = m instanceof HTMLVideoElement ? m.readyState >= 2 : m.complete && m.naturalWidth;
     // вне показа баннер полупрозрачный: видно, где он встанет, но ясно, что сейчас его нет
-    if (win || this.video.paused) {
+    if (win || !this.playing) {
       ctx.save();
       ctx.globalAlpha = b.opacity * (win ? 1 : 0.28);
       if (ready) ctx.drawImage(b.chroma ? this.keyed(m, b.chroma_color) : m, r.x, r.y, r.w, r.h);
       ctx.restore();
     }
-    if (this.video.paused || this.drag) {
+    if (!this.playing) {
       ctx.strokeStyle = '#00c060'; ctx.lineWidth = 4; ctx.setLineDash(win ? [] : [14, 10]);
       ctx.strokeRect(r.x, r.y, r.w, r.h); ctx.setLineDash([]);
       ctx.fillStyle = '#fff'; ctx.lineWidth = 5;
@@ -138,7 +227,7 @@ export class Stage {
 
   keyed(m, color) {
     const mw = m.videoWidth || m.naturalWidth, mh = m.videoHeight || m.naturalHeight, k = Math.min(1, 320 / mw);
-    const c = this.key; c.width = Math.round(mw * k); c.height = Math.round(mh * k);
+    const c = this.keybox; c.width = Math.round(mw * k); c.height = Math.round(mh * k);
     const x = c.getContext('2d', { willReadFrequently: true });
     x.drawImage(m, 0, 0, c.width, c.height);
     const d = x.getImageData(0, 0, c.width, c.height), p = d.data;
@@ -147,7 +236,7 @@ export class Stage {
     for (let i = 0; i < p.length; i += 4) {
       const [u, v] = uv(p[i], p[i + 1], p[i + 2]);
       const dist = Math.hypot(u - u0, v - v0) / 360;
-      p[i + 3] = Math.max(0, Math.min(1, (dist - 0.14) / 0.06)) * 255;
+      p[i + 3] = Math.max(0, Math.min(1, (dist - this.key[0]) / this.key[1])) * 255;
     }
     x.putImageData(d, 0, 0);
     return c;
@@ -194,23 +283,54 @@ export class Stage {
       let x = p.x;
       for (const [text, color] of p.r) { ctx.fillStyle = color; ctx.fillText(text, x, base); x += ctx.measureText(text).width; }
     }
-    this.textBox ||= {};
-    this.textBox[st === this.s.hook ? 'hook' : 'captions'] = [top - o, top + rows.length * st.size + o];
+    return [top - o, top + rows.length * st.size + o];
   }
 
-  captions(ctx, st, t) {
-    const src = this.clip.start + t * this.speed;
+  hook(ctx, st) {
+    const parts = st.text.trim().split(/\*([^*\n]+)\*/), flags = []; // нечётные части — *главные слова*, как в captions.accents
+    parts.forEach((p, i) => { for (const c of p) if (!/\s/.test(c)) flags.push(i % 2 === 1); });
+    const plain = parts.join('');
+    let k = 0;
+    const rows = this.wrap(ctx, st, plain).map(row => {
+      const runs = [];
+      for (const c of row) {
+        const f = /\s/.test(c) ? runs.at(-1)?.[2] ?? false : flags[k++], last = runs.at(-1);
+        if (last && last[2] === f) last[0] += c; else runs.push([c, f ? st.accent : st.color, f]);
+      }
+      return runs;
+    });
+    this.textBox.hook = this.lines(ctx, st, rows);
+  }
+
+  captions(ctx, st, src, sample) {
     const list = this.chunks.filter(c => c.text);
-    let i = list.findIndex((c, k) => src >= c.s && src < (list[k + 1] && list[k + 1].s - c.e < 0.35 * this.speed ? list[k + 1].s : c.e));
+    const i = list.findIndex((c, k) => src >= c.s && src < (list[k + 1] && list[k + 1].s - c.e < 0.35 * this.speed ? list[k + 1].s : c.e));
     let c = list[i];
-    if (!c && this.video.paused) c = { words: [{ s: 0, w: 'Субтитры' }, { s: 1e9, w: 'здесь' }], text: 'x' }; // образец на паузе
+    if (!c && sample && !this.playing) c = { words: [{ s: 0, w: 'Субтитры' }, { s: 1e9, w: 'здесь' }], text: 'x' }; // образец на паузе
     if (!c) return;
     const now = c.words.findLastIndex((w, k) => k === 0 || src >= w.s);
-    const up = x => st.upper ? x.toUpperCase() : x;
-    const text = c.words.map(w => up(w.w)).join(' ');
-    const rows = this.wrap(ctx, st, text);
+    const show = w => { const t = w.bad && this.s.mat.mask ? mask(w.w) : w.w; return st.upper ? t.toUpperCase() : t; };
+    const rows = this.wrap(ctx, st, c.words.map(show).join(' '));
     let k = 0;
-    this.lines(ctx, st, rows.map(r => r.split(' ').map((w, j, a) => [w + (j < a.length - 1 ? ' ' : ''), st.style === 'karaoke' && k++ === now ? st.accent : st.color])));
+    this.textBox.captions = this.lines(ctx, st, rows.map(r => r.split(' ').map((w, j, a) => [w + (j < a.length - 1 ? ' ' : ''), st.style === 'karaoke' && k++ === now ? st.accent : st.color])));
+  }
+
+  overlay(ctx, o) { // плашки историй: числа те же, что у ffmpeg
+    const st = this.styles[o.kind], F = FONTS.montserrat;
+    const rows = o.text.split('\n').map(t => ({ t, size: st.size, color: o.color || st.color }));
+    if (o.label) rows.unshift({ t: o.label, size: st.small, color: st.color });
+    const h = rows.reduce((a, r) => a + r.size, 0), mid = st.anchor === 5;
+    let y = mid ? o.y - h / 2 : o.y;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.lineJoin = 'round';
+    for (const r of rows) {
+      ctx.font = F.css.replace('{}', r.size * F.k);
+      const parts = r.t.split('*'), w = ctx.measureText(parts.join('')).width;
+      let x = mid ? o.x - w / 2 : st.anchor === 9 ? o.x - w : o.x;
+      if (st.plate) { ctx.globalAlpha = st.alpha; ctx.fillStyle = st.plate; ctx.fillRect(x - st.pad, y - st.pad, w + 2 * st.pad, r.size + 2 * st.pad); ctx.globalAlpha = 1; }
+      else { ctx.strokeStyle = '#000'; ctx.lineWidth = st.outline * 2; ctx.strokeText(parts.join(''), x, y + r.size * F.a); }
+      parts.forEach((t, i) => { ctx.fillStyle = i % 2 ? st.accent : r.color; ctx.fillText(t, x, y + r.size * F.a); x += ctx.measureText(t).width; });
+      y += r.size;
+    }
   }
 
   drawGuides(ctx) {
@@ -248,7 +368,7 @@ export class Stage {
     if (this.locked) return;
     const [x, y] = this.pos(e), kind = this.hit(x, y);
     if (!kind) return this.toggle();
-    this.video.pause();
+    this.stop();
     this.canvas.setPointerCapture(e.pointerId);
     const o = kind === 'hook' || kind === 'captions' ? this.s[kind] : this.s.banner;
     this.drag = { kind, x, y, ox: o.x, oy: o.y, ow: o.w };

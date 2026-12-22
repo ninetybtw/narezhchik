@@ -2,12 +2,13 @@
 import json
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
 
-from . import captions, config, db, jobs, media, render, transcribe
+from . import banners, brain, captions, chat, config, db, fon, jobs, media, render, story, transcribe
 from .publish import PLATFORMS
 
 MISSED_AFTER = 2 * 3600
@@ -30,8 +31,47 @@ def banner_file(b: dict) -> Path:
     return config.BANNERS / b["file"]
 
 
-def clip_file(id: str) -> Path:
-    return config.CLIPS / f"{id}.mp4"
+def clip_file(id: str, clean: bool = False) -> Path:
+    return config.CLIPS / f"{id}{'.clean' if clean else ''}.mp4"
+
+
+def fon_file(f: dict) -> Path:
+    return config.FONS / f["file"]
+
+
+def bad_words() -> tuple[str, ...]:
+    """Слова, которые пользователь добавил к словарю мата."""
+    return tuple(w.strip().lower() for w in re.split(r"[,\n]", db.setting("bad_words", "")) if len(w.strip()) > 1)
+
+
+def chat_of(id: str) -> list[dict]:
+    p = src_dir(id) / "chat.json"
+    return json.loads(p.read_text("utf-8")) if p.exists() else []
+
+
+def save_chat(id: str, msgs: list[dict]) -> None:
+    (src_dir(id) / "chat.json").write_text(json.dumps(msgs, ensure_ascii=False), "utf-8")
+
+
+def solid_of(b: dict | None, settings: dict) -> tuple[float, float]:
+    """Доля непрозрачных точек баннера с учётом вырезанного фона."""
+    p = banner_file(b).with_suffix(".rgba.npy") if b else None
+    if not p or not p.exists():
+        return 1.0, 1.0
+    s = render.merge(render.DEFAULTS, settings)["banner"]
+    return banners.solidity(np.load(p), s["chroma_color"] if s["chroma"] else None)
+
+
+def save_solid(path: Path, b: dict) -> None:
+    """Уменьшенный кадр из середины баннера: по нему считаем реальную площадь."""
+    w = 96
+    h = max(1, round(w * b["height"] / b["width"]))
+    seek = ["-ss", f"{b['duration'] / 2:.2f}"] if b["duration"] > 0.3 else []
+    dec = ["-c:v", "libvpx-vp9"] if b["alpha"] and b["vcodec"] in ("vp9", "libvpx-vp9") else []
+    raw = subprocess.run([config.ffmpeg(), "-v", "error", "-nostdin", *seek, *dec, "-i", str(path), "-frames:v", "1", "-vf", f"scale={w}:{h}",
+                          "-f", "rawvideo", "-pix_fmt", "rgba", "-"], capture_output=True).stdout
+    if len(raw) == w * h * 4:
+        np.save(path.with_suffix(".rgba.npy"), np.frombuffer(raw, np.uint8).reshape(h, w, 4))
 
 
 def words_of(id: str) -> list[dict]:
@@ -49,7 +89,7 @@ def clip_chunks(clip: dict) -> list[dict]:
     saved = clip["settings"].get("captions", {}).get("chunks")
     if saved is not None:
         return saved
-    inside = [w for w in words_of(clip["source_id"]) if w["e"] > clip["start"] and w["s"] < clip["end"]]
+    inside = [w for w in words_of(clip["source_id"]) if w["e"] > clip["start"] and w["s"] < clip["end"] and not w.get("x")]
     return captions.group(inside)
 
 
@@ -132,7 +172,50 @@ def _import(job: dict, ctx: jobs.Ctx) -> None:
         db.update("sources", id, status="downloading")
         path, title = download(s["url"], folder, ctx, s.get("cut_from"), s.get("cut_to"))
         db.update("sources", id, file=path.name, title=title)
+        if job["params"].get("chat"):
+            ctx.progress(0, "Скачиваю чат")
+            msgs = download_chat(s["url"], folder, s.get("cut_from"), s.get("cut_to"))
+            if msgs:
+                save_chat(id, msgs)
+            db.update("sources", id, chat=len(msgs))
     jobs.add("analyze", id, db.get("sources", id)["title"], transcribe=job["params"].get("transcribe"))
+
+
+def twitch_tool() -> str | None:
+    """TwitchDownloaderCLI: из PATH или из папки data/bin, куда его положил пользователь."""
+    return shutil.which("TwitchDownloaderCLI") or shutil.which("TwitchDownloaderCLI", path=str(config.DATA / "bin"))
+
+
+def download_chat(url: str, folder: Path, start=None, end=None) -> list[dict]:
+    """Чат записи: YouTube — через yt-dlp, Twitch — через TwitchDownloader. Без чата обходимся, это не ошибка."""
+    try:
+        if m := re.search(r"twitch\.tv/videos/(\d+)", url):
+            tool, out = twitch_tool(), folder / "chat_raw.json"
+            if not tool:
+                return []
+            args = [tool, "chatdownload", "--id", m[1], "-o", str(out)]
+            args += ["-b", f"{int(start)}s"] if start else []
+            args += ["-e", f"{int(end)}s"] if end else []
+            subprocess.run(args, capture_output=True, timeout=3600, check=True)
+        elif re.search(r"youtube\.com|youtu\.be", url):
+            import yt_dlp
+
+            opts = {"skip_download": True, "writesubtitles": True, "subtitleslangs": ["live_chat"], "outtmpl": str(folder / "chat.%(ext)s"),
+                    "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True, "retries": RETRIES, "fragment_retries": RETRIES}
+            with yt_dlp.YoutubeDL(opts) as y:
+                y.extract_info(url)
+            out = next(folder.glob("chat*.live_chat.json"), None)
+        else:
+            return []
+        if not out or not out.exists():
+            return []
+        msgs = chat.parse(out.read_bytes())
+        out.unlink()
+        a = start or 0
+        return [{**m, "t": round(m["t"] - a, 2)} for m in msgs if m["t"] >= a and (not end or m["t"] <= end)]
+    except Exception as e:  # noqa: BLE001 — нет чата, значит ищем моменты по звуку
+        jobs.log.warning("Чат не скачался: %s", e)
+        return []
 
 
 jobs.handler("download", "net", _src_error)(_import)
@@ -166,7 +249,9 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
 
 
 def find(id: str, duration: float, count=10, min_len=20, max_len=45) -> list[dict]:
-    return media.find_moments(loudness_of(id), duration, words_of(id), count, min_len, max_len)
+    loud, msgs = loudness_of(id), chat_of(id)
+    extra = chat.heat(msgs, loud, media.HOP, duration)[0] if msgs else None
+    return media.find_moments(loud, duration, [w for w in words_of(id) if not w.get("x")], count, min_len, max_len, extra)
 
 
 def _tr_error(job, text, cancelled):
@@ -205,17 +290,143 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
     source = db.get("sources", clip["source_id"])
     if not source:
         raise media.MediaError("Исходник удалён")
-    bid = render.merge(render.DEFAULTS, clip["settings"])["banner"]["id"]
+    st = render.merge(render.DEFAULTS, clip["settings"])
+    bid = st["banner"]["id"]
     banner = db.get("banners", bid) if bid else None
     if bid and not banner:
         raise media.MediaError("Баннер удалён из библиотеки. Выбери другой")
+    back = db.get("fons", st["fon"]["id"]) if st["layout"] == "fon" and st["fon"]["id"] else None
+    if st["layout"] == "fon" and (not back or back["status"] != "ready"):
+        raise media.MediaError("Фон под вебку не выбран или ещё не готов")
     db.update("clips", clip["id"], status="rendering", error=None)
     ctx.progress(0, "Собираю ролик")
-    render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
-                  clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled)
+    clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
+                          clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
+                          words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"))
     size = clip_file(clip["id"]).stat().st_size
-    if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size):
+    if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
+        clip_file(clip["id"], True).unlink(missing_ok=True)
+
+
+# ---------- истории ----------
+@jobs.handler("story", "cpu", _src_error)
+def story_job(job: dict, ctx: jobs.Ctx) -> None:
+    """Склеивает куски в новый исходник: дальше он оформляется как обычное видео."""
+    id = job["ref"]
+    s = db.get("sources", id)
+    if not s:
+        return
+    parent = db.get("sources", s["parent"])
+    if not parent:
+        raise media.MediaError("Исходное видео удалено, историю уже не пересобрать")
+    db.update("sources", id, status="analyzing", error=None)
+    spec, folder = s["story"], src_dir(id)
+    peak = spec["peak"] or loudest(parent["id"], spec["parts"][-1])
+    segs = story.plan(spec["parts"], peak, spec)
+    ctx.progress(0.02, "Склеиваю историю")
+    tmp = folder / "new.mp4"
+    try:
+        story.cut(src_file(parent), segs, (parent["width"], parent["height"]), parent["has_audio"], tmp, spec.get("cam"), spec.get("ads") or [],
+                  lambda p: ctx.progress(0.02 + p * 0.9, "Склеиваю историю"), ctx.cancelled)
+        tmp.replace(folder / "source.mp4")
+    finally:
+        tmp.unlink(missing_ok=True)
+    path, total = folder / "source.mp4", segs[-1]["t1"]
+    info = media.probe(path)
+    media.poster(path, folder / "poster.jpg", total * 0.5)
+    np.save(folder / "loudness.npy", media.loudness(path, ctx.cancelled))
+    (folder / "words.json").write_text(json.dumps(story.words(words_of(parent["id"]), segs), ensure_ascii=False), "utf-8")
+    ev = story.events(segs, spec, lagged_chat(parent), bad_words())
+    if not db.update("sources", id, status="ready", file="source.mp4", preview="source.mp4", duration=info["duration"], width=info["width"],
+                     height=info["height"], fps=info["fps"], has_audio=True, transcript=parent.get("transcript"), moments=[], overlays=ev,
+                     joints=[g["t0"] for i, g in enumerate(segs) if i and segs[i - 1]["kind"] not in ("card", "teaser")]):
+        shutil.rmtree(folder, ignore_errors=True)
+        return
+    end = round(min(total, info["duration"]), 3)
+    mine = db.all("clips", source_id=id)
+    if mine:
+        for c in mine:
+            st = render.merge(render.DEFAULTS, c["settings"])
+            st["captions"]["chunks"] = None
+            db.update("clips", c["id"], start=0.0, end=end, settings=st, status="draft", error=None)
+    else:
+        st = render.merge(render.DEFAULTS, s.get("base"))
+        st["captions"]["chunks"], st["ads"] = None, []  # чужую рекламу закрыли при склейке
+        st["speed"] = 1.0
+        if st["layout"] == "crop" and len(ev):
+            st["layout"] = "blur"
+        db.insert("clips", {"source_id": id, "title": s["title"], "start": 0.0, "end": end, "settings": st, "status": "draft", "description": ""})
+
+
+def loudest(id: str, part: dict, length: float = 1.5) -> dict | None:
+    """Самые громкие полторы секунды куска: ими начинается и заканчивается история."""
+    x = loudness_of(id)[int(part["start"] / media.HOP): int(part["end"] / media.HOP)]
+    k = int(length / media.HOP)
+    if len(x) < k:
+        return None
+    c = np.convolve(x, np.ones(k), "valid")
+    a = part["start"] + int(c.argmax()) * media.HOP
+    return {"start": round(a, 2), "end": round(min(part["end"], a + length), 2)}
+
+
+def lagged_chat(s: dict) -> list[dict]:
+    """Сообщения чата, сдвинутые к моменту в эфире."""
+    msgs = chat_of(s["id"])
+    if not msgs:
+        return []
+    lag = chat.heat(msgs, loudness_of(s["id"]), media.HOP, s["duration"])[1]
+    return [{**m, "t": m["t"] - lag} for m in msgs if m["t"] >= lag]
+
+
+# ---------- Claude ----------
+def _judge_error(job, text, cancelled):
+    db.update("sources", job["ref"], judging=False, judge_error=None if cancelled else text)
+
+
+@jobs.handler("judge", "net", _judge_error)
+def judge_job(job: dict, ctx: jobs.Ctx) -> None:
+    s = db.get("sources", job["ref"])
+    if not s:
+        return
+    ctx.progress(0.01, "Claude читает моменты")
+    out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], s["title"], db.setting("judge_rules", ""),
+                      lambda p: ctx.progress(p, "Claude читает моменты"))
+    db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
+
+
+# ---------- фоны под вебку ----------
+def _fon_error(job, text, cancelled):
+    if cancelled:
+        db.delete("fons", job["ref"])
+    else:
+        db.update("fons", job["ref"], status="error", error=text)
+
+
+@jobs.handler("fon", "cpu", _fon_error)
+def fon_job(job: dict, ctx: jobs.Ctx) -> None:
+    f = db.get("fons", job["ref"])
+    if not f:
+        return
+    out = config.FONS / f"{f['id']}.mp4"
+    part = config.FONS / f"{f['id']}.part.mp4"
+    try:
+        if f["kind"] == "gen":
+            ctx.progress(0, "Рисую фон")
+            fon.make(f["mode"], f["seed"], f["duration"], part, f.get("palette"), lambda p: ctx.progress(p, "Рисую фон"), ctx.cancelled)
+        else:  # своё видео приводим к нужному виду: без звука, проиграет любой браузер
+            ctx.progress(0, "Готовлю фон")
+            src = config.FONS / f["raw"]
+            media.run_ffmpeg(["-i", str(src), "-t", "600", "-an", "-vf", "scale='min(1920,iw)':-2,fps=30", "-c:v", "libx264", "-preset", "veryfast",
+                              "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(part)],
+                             min(600, f["duration"]), lambda p: ctx.progress(p, "Готовлю фон"), ctx.cancelled)
+            src.unlink(missing_ok=True)
+        part.replace(out)
+        info = media.probe(out)
+        media.poster(out, config.FONS / f"{f['id']}.jpg", info["duration"] / 2)
+    finally:
+        part.unlink(missing_ok=True)
+    db.update("fons", f["id"], status="ready", file=out.name, duration=info["duration"], width=info["width"], height=info["height"])
 
 
 # ---------- публикация ----------
@@ -231,7 +442,7 @@ def publish_job(job: dict, ctx: jobs.Ctx) -> None:
     acc, clip = db.get("accounts", post["account_id"]), db.get("clips", post["clip_id"])
     if not acc:
         raise media.MediaError("Аккаунт отключён")
-    path = clip_file(post["clip_id"])
+    path = clip_file(post["clip_id"], bool(clip and clip.get("clean") and acc["platform"] == "yt"))  # на YouTube — без мата
     if not clip or clip["status"] != "done" or not path.exists():
         raise media.MediaError("Готового файла нет. Собери ролик заново")
     ctx.progress(0, "Отправляю")

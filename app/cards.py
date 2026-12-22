@@ -1,0 +1,85 @@
+"""Карточки заказчиков: что сведено из таблицы «Баннерка: кому писать» и карточек комплекта «Ферма».
+
+Это стартовые значения. Пользователь правит карточки в программе, его версия лежит в базе.
+Чего нет в карточке, то не проверяется.
+"""
+FIELDS = {
+    "id": "", "name": "", "kind": "banner",  # banner — платит рекламодатель, streamer — платит стример
+    "rate": "", "contact": "", "note": "", "source": "", "checked": "",  # checked — когда сверяли с каналом
+    "platforms": ["tt", "ig", "yt"], "games": [],
+    "min_area": None, "min_width": None, "native_min": False,  # доли экрана; native_min — не меньше исходного размера
+    "mode": None,  # full, middle, early, once
+    "dur": None, "sound": False, "chroma": False, "center_solid": False, "clear_icons": False,
+    "game_share": None, "max_speed": None, "min_len": None, "max_len": None,
+    "no_banner": False, "desc_start": "", "desc_end": "",
+    "submit_days": None, "min_views": None, "day_first": None, "day_next": None, "refresh_days": None,
+    "case": False,  # сайт с кейсами: показываем предупреждение
+    "manual": [], "ask": [],
+}
+
+_CARDS = [
+    {"id": "playerok", "name": "Playerok Клипы", "rate": "Reels 250 ₽ / 100к, TikTok ≈250–300 ₽ по отбору", "source": "@playerokclips, сен 2026",
+     "platforms": ["ig", "tt"], "min_area": 1 / 6, "mode": "full", "clear_icons": True, "submit_days": 14, "min_views": 100_000,
+     "refresh_days": 30, "contact": "@playerokclips_bot", "note": "YouTube закрыт. Для выплаты нужна запись экрана со статистикой.",
+     "manual": ["нет криминала и военной темы", "для TikTok менеджер одобрил аккаунт"]},
+    {"id": "funpay", "name": "FunPay", "rate": "Shorts 700 ₽, TikTok 200 ₽ / 100к", "source": "@funpay_cliphub, сен 2026",
+     "platforms": ["yt", "tt"], "min_width": 0.9, "mode": "full", "contact": "@funpay_cliphub_bot",
+     "manual": ["на баннере только надпись Funpay.com"], "ask": ["открыта ли регистрация новых каналов", "висит ли баннер весь ролик"]},
+    {"id": "starvell", "name": "StarVell", "rate": "TikTok 700 ₽, Shorts 500 ₽ / 100к", "source": "@starvell_clips, сен 2026",
+     "platforms": ["tt", "yt"], "games": ["Roblox"], "mode": "full", "min_views": 20_000, "contact": "@starvell_clips_bot",
+     "manual": ["на баннере STARVELL", "в кадре геймплей Roblox"], "ask": ["размер и место баннера"]},
+    {"id": "ggsel", "name": "GGSEL (через Promiqo)", "rate": "до $8 / 100к", "source": "@ggsel_banner_event, сен 2026",
+     "mode": "full", "native_min": True, "contact": "@promiqo_bot", "note": "Сначала дождись одобрения оффера ggsel в боте.",
+     "ask": ["где и сколько держать баннер"]},
+    {"id": "copybanner", "name": "CopyBanner", "rate": "250–500 ₽ / 100к", "source": "copybanner.com, дек 2026", "mode": "full",
+     "contact": "copybanner.com", "note": "Баннер из каталога, ставка зависит от кампании."},
+    {"id": "topskin", "name": "TopSkin", "rate": "$1,5 за 1000 по CS2, $0,3 другое, Shorts вдвое меньше", "source": "@topskin_tiktok, окт 2026",
+     "platforms": ["tt", "yt"], "min_area": 0.25, "mode": "middle", "sound": True, "max_speed": 1.4, "min_len": 10,
+     "submit_days": 7, "min_views": 10_000, "day_first": 10, "day_next": 20, "case": True, "contact": "@topskin_robot",
+     "note": "В роликах от минуты баннер ставят на 0:30 и дальше раз в минуту. Для выплаты нужна запись экрана со статистикой.",
+     "manual": ["в кадре и в речи нет других проектов", "ролик не продвигали через TikTok Ads"]},
+    {"id": "dogdrop", "name": "DogDrop", "rate": "$1,75 за 1000 нарезки партнёров, $1,5 CS2, $0,3 другое, Shorts втрое дешевле",
+     "source": "@dogdrop_media, сен 2026", "mode": "early", "clear_icons": True, "max_speed": 1.4, "min_len": 10, "submit_days": 7,
+     "case": True, "contact": "@dogdrop_media", "note": "Баннер в первых 30% ролика, дальше по одному на каждую минуту.",
+     "manual": ["нет детского контента"], "ask": ["минимальный размер баннера"]},
+    {"id": "csdog", "name": "CsDog", "rate": "спросить, раньше до $100 / 100к", "source": "@csdogTikTok, окт 2026", "platforms": ["tt"],
+     "games": ["CS2"], "game_share": 0.6, "mode": "full", "chroma": True, "center_solid": True, "min_views": 10_000, "case": True,
+     "contact": "@csdog_tiktok", "manual": ["в кадре не видно процента апгрейда: за это банят ролик"],
+     "ask": ["ставка", "сколько секунд и где держать баннер", "берут ли Shorts и Reels"]},
+    {"id": "csgorun", "name": "CSGORUN, вставка 5 сек", "rate": "$0,05–0,4 за 1000, сплитскрин $1", "source": "@Partnerrun, окт 2026",
+     "mode": "once", "dur": 5, "min_views": 2_000, "case": True, "contact": "@TaskHunterRunBot",
+     "note": "До 10 видео в задании, 2 задания на 7 дней. За мемы и обзоры интерфейса ставка выше.",
+     "manual": ["на аккаунте от 1000 подписчиков — ссылка в профиле"], "ask": ["размер вставки и нужен ли звук"]},
+    {"id": "skinhouse", "name": "SkinHouse", "rate": "$1,5 за 1000 нарезки стримов, $1,2 CS2, $0,5 другое", "source": "skinhouse.partners",
+     "platforms": ["tt"], "mode": "full", "case": True, "contact": "skinhouse.partners",
+     "manual": ["нет баннеров других сайтов, и на вебке стримера тоже", "ролик нигде раньше не выкладывали"],
+     "ask": ["размер и место баннера", "подходят ли нарезки чужих стримов"]},
+    {"id": "spyclips", "name": "SpyClips", "rate": "$10 / 100к", "source": "@SpyClips, ноя 2026", "games": ["CS2", "Dota 2"], "mode": "full",
+     "submit_days": 10, "min_views": 10_000, "case": True, "contact": "@spyclips_manager", "note": "Выплаты 1 и 15 числа.",
+     "manual": ["стоит новый баннер, который выдают с 1 ноября"], "ask": ["размер и место баннера"]},
+    {"id": "musordrop", "name": "Musor Drop", "rate": "$0,7 за 1000 по CS2, $0,25 другое", "source": "@musor_tiktok, сен 2026", "mode": "full",
+     "min_views": 30_000, "case": True, "contact": "@vip_musor", "ask": ["платят ли сейчас: осенью выплаты ставили на паузу", "размер и место баннера"]},
+    {"id": "dinodrop", "name": "DinoDrop", "rate": "1–2 USDT за 1000 с баннером", "source": "@DinoDrop_CS", "mode": "full", "case": True,
+     "contact": "@DinoDrop_CS", "ask": ["размер, место и длина баннера", "порог просмотров и срок подачи"]},
+    {"id": "bigballs", "name": "BigBalls", "rate": "$0,2–2 за 1000, на сайте пишут по-разному", "source": "bigballs.partners",
+     "platforms": ["tt", "yt"], "games": ["CS2"], "mode": "full", "case": True, "contact": "bigballs.partners",
+     "ask": ["точная ставка за нарезку стрима", "размер и место баннера"]},
+    {"id": "dustcs", "name": "DUSTCS", "rate": "$0,01 за 1000, почти ничего", "source": "partners.dustcs.com", "platforms": ["tt", "yt"],
+     "games": ["CS2"], "mode": "full", "sound": True, "case": True, "contact": "partners.dustcs.com", "ask": ["размер и место баннера"]},
+    {"id": "strogo", "name": "Строго (нарезки)", "kind": "streamer", "rate": "$25 за нарезку от 5 минут, за короткие спросить",
+     "source": "@strogotiktok, сен 2026", "platforms": ["tt", "yt"], "no_banner": True, "submit_days": 7, "min_views": 15_000,
+     "desc_end": "twitch.tv/strogo", "contact": "@MARKL1NCK", "note": "Стрим не старше 30 дней.",
+     "manual": ["Строго в кадре", "чужая реклама на стриме закрыта", "в профиле указан твой Telegram", "ролик нигде раньше не выкладывали"],
+     "ask": ["работает ли программа и сколько платят за короткие ролики"]},
+    {"id": "mellstroy", "name": "Mellstroy (нарезки)", "kind": "streamer", "rate": "≈$20 / 100к", "source": "@mellstroytiktok, дек 2026",
+     "no_banner": True, "min_views": 100_000, "desc_start": "TWITCH: MELLSTROY", "contact": "@moderatortik", "note": "Выплаты задерживают.",
+     "manual": ["Меллстрой в центре кадра", "оригинальный звук", "нет призывов лайкать"]},
+    {"id": "zloy", "name": "Злой (нарезки)", "kind": "streamer", "rate": "$25 / 100к, мемы $7,5", "source": "Darebay, сен 2026",
+     "min_views": 100_000, "contact": "чат ZLOYnEdit", "note": "Выплаты раз в неделю.", "ask": ["можно ли ставить чужой баннер"]},
+    {"id": "evelone", "name": "Эвелон (нарезки)", "kind": "streamer", "rate": "призы топ-3 за период, фикс уточнить",
+     "source": "@EveloneTikTok, окт 2026", "platforms": ["tt", "yt"], "contact": "@EveloneTikTok",
+     "ask": ["действует ли фикс", "ролик до 14 дней и до 2 аккаунтов — ещё в силе?", "можно ли ставить чужой баннер"]},
+    {"id": "clipping", "name": "Content Rewards и другие биржи", "rate": "≈$100 / 100к", "source": "contentrewards.com, дек 2026",
+     "contact": "contentrewards.com", "note": "Нужна англоязычная аудитория. Требования к логотипу — в брифе кампании."},
+]
+DEFAULT = {c["id"]: {**FIELDS, **c} for c in _CARDS}
