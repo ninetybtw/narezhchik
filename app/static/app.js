@@ -1,6 +1,7 @@
 // Страницы и навигация.
 import { $, act, api, fill, h, parseTime, plural, time, toast, upload } from './lib.js';
 import { clientsPage } from './clients.js';
+import { streamersPage } from './streamers.js';
 import { editor, thumb } from './editor.js';
 
 const main = $('#main');
@@ -18,7 +19,7 @@ async function route() {
   try {
     meta = await api('GET', '/api/meta');
     const box = h('div', {});
-    const made = await (name === 'video' ? editor(box, id, meta, sub) : ({ banners: materialsPage, clients: b => clientsPage(b, meta), publish: publishPage, settings: settingsPage }[name] || videosPage)(box));
+    const made = await (name === 'video' ? editor(box, id, meta, sub) : ({ banners: materialsPage, clients: b => clientsPage(b, meta), streamers: b => streamersPage(b, meta, jobsNow), publish: publishPage, settings: settingsPage }[name] || videosPage)(box));
     if (mine !== turn) return made?.leave?.();
     fill(main, box);
     page = { ...made, id: name === 'video' ? id : null };
@@ -26,11 +27,13 @@ async function route() {
 }
 
 // ---------- видео ----------
-const SRC = { uploading: 'Загружается', queued: 'В очереди', downloading: 'Скачивается', analyzing: 'Разбирается', error: 'Не получилось' };
+const SRC = { uploading: 'Загружается', queued: 'В очереди', downloading: 'Скачивается', analyzing: 'Разбирается', live: 'Идёт запись эфира', archived: 'Запись удалена, ролики остались', error: 'Не получилось' };
 async function videosPage(root) {
   const grid = h('div', { class: 'grid' });
   const tr = h('input', { type: 'checkbox', checked: localStorage.tr !== '0', onchange: () => { localStorage.tr = tr.checked ? '1' : '0'; } });
   const url = h('input', { type: 'url', placeholder: 'Ссылка на YouTube, Twitch, Kick, VK Видео', 'aria-label': 'Ссылка на видео' });
+  const people = await api('GET', '/api/streamers'), who = h('select', { 'aria-label': 'Стример' }, h('option', { value: '' }, 'Не указан'), people.map(p => h('option', { value: p.id, selected: p.id === localStorage.who }, p.name)));
+  who.onchange = () => { localStorage.who = who.value; };
   const from = h('input', { class: 'tc', placeholder: '0:00', 'aria-label': 'Скачать с' }), to = h('input', { class: 'tc', placeholder: 'конец', 'aria-label': 'Скачать до' });
   const ch = h('input', { type: 'checkbox', checked: localStorage.ch === '1', onchange: () => { localStorage.ch = ch.checked ? '1' : '0'; } });
   const prog = h('div', { class: 'up' });
@@ -38,7 +41,7 @@ async function videosPage(root) {
     for (const f of files) {
       const line = h('p', {}, f.name, h('progress', { max: 1, value: 0 }));
       prog.append(line);
-      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
+      try { await upload(`/api/sources/upload?name=${encodeURIComponent(f.name)}&transcribe=${tr.checked}&streamer=${who.value}`, f, p => { line.lastChild.value = p; }); } catch (e) { toast(e.message, true); }
       line.remove(); jobsNow(); await draw();
     }
   };
@@ -47,12 +50,13 @@ async function videosPage(root) {
   for (const n of ['dragover', 'dragleave', 'drop']) drop.addEventListener(n, e => { e.preventDefault(); drop.classList.toggle('over', n === 'dragover'); if (n === 'drop') send([...e.dataTransfer.files]); });
   root.append(h('section', { class: 'intake' }, drop,
     h('form', { class: 'link', onsubmit: e => { e.preventDefault(); go({ currentTarget: e.submitter }); } }, h('label', { class: 'field' }, h('span', {}, 'Или вставь ссылку'), url),
-      h('div', { class: 'row' }, h('span', { class: 'mute' }, 'Только кусок: с'), from, h('span', { class: 'mute' }, 'до'), to, h('button', { class: 'main' }, 'Скачать')),
+      h('div', { class: 'row' }, h('span', { class: 'mute' }, 'Только кусок: с'), from, h('span', { class: 'mute' }, 'до'), to, h('button', { class: 'main' }, 'Скачать'), h('button', { type: 'button', title: 'Записывать прямой эфир, пока он идёт', onclick: act(async () => { if (!url.value.trim()) throw new Error('Вставь ссылку на канал или трансляцию'); await api('POST', '/api/sources/url', { url: url.value, live: true, transcribe: tr.checked, streamer: who.value }); url.value = ''; jobsNow(); await draw(); toast('Записываю эфир. Остановить можно в любой момент'); }) }, 'Записать эфир')),
+      people.length ? h('label', { class: 'field' }, h('span', {}, 'Стример'), who) : h('p', { class: 'mute' }, h('a', { href: '#/streamers' }, 'Заведи карточку стримера'), ', чтобы не обводить вебку в каждом ролике.'),
       h('label', { class: 'check' }, tr, 'Сразу распознать речь для субтитров'),
       h('label', { class: 'check' }, ch, h('span', {}, 'Скачать и чат: по реакциям моменты находятся точнее', h('small', {}, meta.twitch_tool ? 'YouTube и Twitch' : 'YouTube. Для Twitch положи TwitchDownloaderCLI в папку data/bin или добавь файл чата вручную'))), prog)), grid);
   const go = act(async () => {
     const t = i => { if (!i.value.trim()) return null; const v = parseTime(i.value); if (v === null) throw new Error('Время пишется так: 1:23:45'); return v; };
-    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked });
+    await api('POST', '/api/sources/url', { url: url.value, from: t(from), to: t(to), transcribe: tr.checked, chat: ch.checked, streamer: who.value });
     url.value = from.value = to.value = ''; jobsNow(); await draw();
   });
   async function draw() {
@@ -62,6 +66,7 @@ async function videosPage(root) {
       return h('article', { class: 'card' }, h(ready ? 'a' : 'div', { class: 'pic', href: ready ? `#/video/${s.id}` : null }, ready ? h('img', { src: `/media/poster/${s.id}`, alt: '', loading: 'lazy' }) : h('span', {}, SRC[s.status])),
         h('div', { class: 'cap' }, h(ready ? 'a' : 'b', { class: 'name', href: ready ? `#/video/${s.id}` : null }, s.title),
           h('span', { class: 'mute' }, ready ? `${time(s.duration)}, ${s.parent ? 'склейка' : s.clips ? plural(s.clips, 'ролик', 'ролика', 'роликов') : 'ещё не нарезано'}` : ''), s.error && h('span', { class: 'err' }, s.error),
+          s.status === 'live' && h('button', { class: 'main', onclick: act(async () => { await api('POST', `/api/sources/${s.id}/stop`); toast('Останавливаю. Записанное сейчас разберу на моменты'); }) }, 'Остановить и нарезать'),
           s.status === 'error' && h('button', { onclick: act(async () => { await api('POST', `/api/sources/${s.id}/retry`); jobsNow(); await draw(); }) }, 'Повторить'),
           h('button', { class: 'quiet danger', onclick: act(async () => { if (confirm(`Удалить «${s.title}» и все его ролики? Файлы сотрутся с диска.`)) { await api('DELETE', `/api/sources/${s.id}`); await draw(); } }) }, 'Удалить')));
     }) : [h('p', { class: 'mute wide' }, 'Здесь появятся загруженные видео. Из каждого Нарезчик достанет яркие моменты и соберёт вертикальные ролики.')]));
@@ -75,7 +80,18 @@ async function materialsPage(root) {
   const top = h('section', {}), low = h('section', { class: 'fons' });
   root.append(top, low);
   await bannersPart(top);
+  const snd = h('section', { class: 'fons' }); root.append(snd); await soundsPart(snd);
   return { refresh: await fonsPart(low) };
+}
+
+async function soundsPart(root) {
+  const list = h('div', { class: 'items sfx' });
+  const file = h('input', { type: 'file', accept: '.mp3,.wav,.ogg,.m4a', multiple: true, class: 'sr', onchange: act(async () => { const fs = [...file.files]; file.value = ''; for (const f of fs) await api('PUT', `/api/sfx/upload?name=${encodeURIComponent(f.name)}`, f); await draw(); }) });
+  root.append(h('h2', {}, 'Звуки'), h('p', { class: 'mute' }, 'Короткие звуки для приближения: удар, вжух. Не больше двух за ролик. Бери только те, на которые есть права.'), h('div', { class: 'row' }, h('label', { class: 'btn' }, 'Загрузить звуки', file)), list);
+  async function draw() {
+    fill(list, (await api('GET', '/api/sfx')).map(f => h('div', { class: 'item' }, h('span', {}, h('b', {}, f.name)), h('audio', { src: `/media/sfx/${f.id}`, controls: true, preload: 'none' }), h('button', { class: 'quiet danger', onclick: act(async () => { await api('DELETE', `/api/sfx/${f.id}`); await draw(); }) }, 'Удалить'))));
+  }
+  await draw();
 }
 
 async function fonsPart(root) {
@@ -132,6 +148,7 @@ async function publishPage(root) {
         h('span', { class: 'mute' }, `${time(c.duration)}, ${(c.size / 1e6).toFixed(1)} МБ${c.profile ? ', ' + c.profile : ''}`),
         c.look.length ? h('details', {}, h('summary', {}, 'Проверь перед постом'), h('ul', { class: 'look-list' }, c.look.map(t => h('li', {}, h('label', { class: 'check' }, h('input', { type: 'checkbox' }), t))))) : null,
         h('div', { class: 'row' }, h('a', { class: 'btn', href: `/media/clip/${c.id}/download` }, 'Скачать'), c.clean && h('a', { class: 'btn', href: `/media/clip/${c.id}/download?clean=true` }, 'Без мата'), h('a', { class: 'btn', href: `#/video/${c.source_id}/${c.id}` }, 'Изменить'),
+          h('button', { onclick: act(async () => { const x = await api('POST', `/api/clips/${c.id}/export`); toast(`Ролик и памятка лежат в ${x.folder}`); }) }, 'В папку'),
           h('button', { class: 'quiet', onclick: e => byHand(c, e.currentTarget.parentElement.parentElement) }, 'Выложил вручную')))))
       : [h('p', { class: 'mute' }, 'Собранные ролики появятся здесь. Открой видео и нажми «Собрать».')]));
   }
@@ -154,6 +171,7 @@ async function publishPage(root) {
       has('ig') && chosen.some(c => c.has_banner) && h('p', { class: 'mute' }, 'Instagram через API не умеет ставить метку рекламы. Если она нужна, включи её в приложении.'),
       has('yt') && chosen.some(c => c.clean) && h('p', { class: 'mute' }, 'На YouTube уйдёт версия с запиканным матом, в остальные — обычная.'),
       chosen.flatMap(c => to.filter(a => c.platforms && c.profile && !c.platforms.includes(a.platform)).map(a => `${c.profile} не платит за ${NET[a.platform]}`)).filter((t, i, l) => l.indexOf(t) === i).map(t => h('p', { class: 'warn' }, t)),
+      n > 2 && o.when === 'now' && h('p', { class: 'mute' }, 'Новым аккаунтам хватит одного-двух роликов в день. Остальные лучше поставить в расписание.'),
       dup.length ? h('p', { class: 'warn' }, `Один и тот же ролик уйдёт в несколько аккаунтов ${dup.map(k => NET[k]).join(' и ')}. За дубли соцсети режут охваты и банят. Лучше раздать разным аккаунтам разные ролики.`) : '',
       h('div', { class: 'choice' }, [['now', 'Сейчас'], ['plan', 'По расписанию']].map(([k, t]) => h('button', { 'aria-pressed': String(o.when === k), onclick: () => { o.when = k; drawForm(); } }, t))),
       ...(o.when === 'plan' ? [h('label', { class: 'field' }, h('span', {}, 'Первый ролик'), h('input', { type: 'datetime-local', value: o.at, onchange: e => { o.at = e.target.value; } })),
@@ -221,7 +239,8 @@ async function settingsPage(root) {
     const net = (k, what, ready, connect, steps, fields) => h('section', { class: 'net' }, h('h2', {}, NET[k]), h('p', {}, what), mine(k), ready && connect,
       h('details', { open: !ready }, h('summary', {}, ready ? 'Ключи приложения' : 'Как подключить'), h('ol', {}, steps.map(s => h('li', {}, s))), keyForm(fields)));
     const token = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Токен из Graph API Explorer' });
-    const K = meta.keys;
+    const K = meta.keys, sys = h('div', {}), disk = await api('GET', '/api/storage'), tune = await api('GET', '/api/tuning'), gb = x => (x / 1e9).toFixed(1) + ' ГБ';
+    const save = (k, what) => act(async e => { meta = await api('POST', '/api/settings', { [k]: e.target.value }); toast(what); });
     fill(root, h('h1', {}, 'Аккаунты'),
       h('p', { class: 'mute' }, 'Нарезчик публикует через официальные API. Пароли от соцсетей он не спрашивает, ключи и доступы лежат только на этом компьютере, в папке data.'),
       h('div', { class: 'nets' },
@@ -242,6 +261,16 @@ async function settingsPage(root) {
         h('label', { class: 'field' }, h('span', {}, 'Модель'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { claude_model: e.target.value }); toast('Модель выбрана'); }) }, Object.entries(meta.claude.models).map(([k, t]) => h('option', { value: k, selected: k === meta.claude.model }, t)))),
         h('label', { class: 'field' }, h('span', {}, 'Что не брать в ролики'), h('textarea', { rows: 2, value: meta.judge_rules, placeholder: 'Разговоры о политике, личные звонки', onchange: act(async e => { meta = await api('POST', '/api/settings', { judge_rules: e.target.value }); toast('Сохранено'); }) }))),
       h('section', { class: 'net' }, h('h2', {}, 'Мат'), h('p', {}, 'Словарь уже встроен. Сюда допиши слова, которые тоже надо закрывать и запикивать.'), h('textarea', { rows: 3, value: meta.bad_words, 'aria-label': 'Свои слова', placeholder: 'через запятую', onchange: act(async e => { meta = await api('POST', '/api/settings', { bad_words: e.target.value }); toast('Сохранено'); }) })),
+      h('section', { class: 'net' }, h('h2', {}, 'Отбор моментов'), h('label', { class: 'field' }, h('span', {}, 'Порог: ниже этого балла Claude моменты не отмечаются'), h('input', { type: 'number', min: 0, max: 100, value: meta.threshold, onchange: save('threshold', 'Порог сохранён') })),
+        tune.best && tune.best !== meta.threshold ? h('div', { class: 'warn' }, `По твоим решениям (${tune.count}) лучше подошёл бы порог ${tune.best}. `, h('button', { onclick: act(async () => { meta = await api('POST', '/api/settings', { threshold: tune.best }); toast('Порог изменён'); await draw(); }) }, `Поставить ${tune.best}`)) : h('p', { class: 'mute' }, tune.count < 10 ? `Когда наберётся 10 решений по оценённым моментам, подскажу порог. Сейчас ${tune.count}.` : 'Твои решения совпадают с текущим порогом.'),
+        tune.count >= 10 ? h('details', {}, h('summary', {}, 'Что было бы при разных порогах'), h('div', { class: 'scroll' }, h('table', { class: 'tune' }, h('thead', {}, h('tr', {}, ['Порог', 'Годных', 'Лишних', 'Потеряно'].map(t => h('th', {}, t)))), h('tbody', {}, tune.rows.map(r => h('tr', {}, [r.t, r.taken, r.junk, r.lost].map(x => h('td', {}, x)))))))) : null,
+        tune.why.length ? h('p', { class: 'mute' }, 'Почему отбрасываешь: ' + tune.why.map(([t, n]) => `${t.toLowerCase()} (${n})`).join(', ')) : null),
+      h('section', { class: 'net' }, h('h2', {}, 'Рубрики'), h('p', {}, 'Надписи для историй, по одной на строку. {name} — стример, {delta} — на сколько изменился счётчик, {last} — сколько осталось, {day} — номер серии.'), h('textarea', { rows: 5, value: meta.rubrics.join('\n'), 'aria-label': 'Рубрики', onchange: act(async e => { meta = await api('POST', '/api/settings', { rubrics: e.target.value.split('\n') }); toast('Рубрики сохранены'); }) })),
+      h('section', { class: 'net' }, h('h2', {}, 'Telegram'), h('p', {}, 'Бот напишет о сильных моментах эфира, о сроках сдачи и ошибках публикации. Создай бота у @BotFather, вставь токен, напиши боту любое слово и подключи.'), keyForm([['tg_token', 'Токен бота']]), K.tg_token ? h('button', { onclick: act(async () => { const x = await api('POST', '/api/telegram'); meta.tg = true; toast(`Подключено: ${x.name}`); }) }, meta.tg ? 'Проверить ещё раз' : 'Подключить') : null),
+      h('section', { class: 'net' }, h('h2', {}, 'Место на диске'), h('p', {}, `Записи ${gb(disk.sources)}, ролики ${gb(disk.clips)}, модели ${gb(disk.models)}, выгрузка ${gb(disk.out)}. Свободно ${gb(disk.free)}.`),
+        h('label', { class: 'field' }, h('span', {}, 'Стирать записи старше, дней. Ролики остаются'), h('input', { type: 'number', min: 0, max: 365, value: meta.keep_days || '', placeholder: 'не стирать', onchange: save('keep_days', 'Сохранено') })),
+        h('button', { onclick: act(async () => { const d = prompt('Стереть записи старше скольких дней? Готовые ролики останутся.', '7'); if (!d) return; const x = await api('POST', '/api/storage/clean', { days: +d }); toast(x.count ? `Стёрто: ${plural(x.count, 'запись', 'записи', 'записей')}` : 'Таких записей нет'); await draw(); }) }, 'Освободить место')),
+      h('section', { class: 'net' }, h('h2', {}, 'Проверка системы'), h('p', {}, 'Покажет, всё ли работает на этом компьютере.'), h('button', { onclick: act(async () => { fill(sys, h('ul', { class: 'doc' }, (await api('GET', '/api/doctor')).map(x => h('li', { class: x.ok ? 'fine' : x.ok === false ? 'no' : 'look' }, h('b', {}, x.name), h('small', {}, x.text))))); }) }, 'Проверить'), sys),
       h('section', { class: 'net speech' }, h('h2', {}, 'Распознавание речи'), h('div', { class: 'row' },
         h('label', { class: 'field' }, h('span', {}, 'Модель'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { whisper_model: e.target.value }); toast('Модель выбрана'); }) }, Object.entries(meta.models).map(([k, t]) => h('option', { value: k, selected: k === meta.model }, `${k}: ${t}`)))),
         h('label', { class: 'field' }, h('span', {}, 'Язык видео'), h('select', { onchange: act(async e => { meta = await api('POST', '/api/settings', { language: e.target.value }); toast('Язык выбран'); }) }, [['ru', 'Русский'], ['en', 'Английский'], ['', 'Определять самому']].map(([k, t]) => h('option', { value: k, selected: k === (meta.language || '') }, t))))))));

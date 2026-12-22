@@ -137,3 +137,15 @@ def test_restart_does_not_repost(api):
     r = db.insert("jobs", {"kind": "render", "ref": "нет", "title": "", "params": {}, "status": "running"})
     jobs.recover()
     assert db.get("posts", p["id"])["status"] == "error" and db.get("jobs", r["id"])["status"] == "queued"
+
+
+def test_clips_from_old_versions_still_open(api, src):
+    """В роликах прошлых версий нет новых настроек: сервер дополняет их сам."""
+    from app import render
+    c = db.insert("clips", {"source_id": src["id"], "title": "старый", "start": 0, "end": 5, "settings": {"layout": "crop", "banner": {"id": None}}, "status": "draft"})
+    s = ok(api.get(f"/api/sources/{src['id']}"))["clips"][0]["settings"]
+    assert s["layout"] == "crop" and set(s) == set(render.DEFAULTS) and set(s["banner"]) == set(render.DEFAULTS["banner"])
+    ok(api.get("/api/clips"))
+    ok(api.post("/api/render", json={"ids": [c["id"]]}))
+    drain()
+    assert db.get("clips", c["id"])["status"] == "done"

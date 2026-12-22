@@ -7,7 +7,7 @@ import time
 from . import db, media
 
 log = logging.getLogger("narezchik")
-_queues = {"cpu": queue.Queue(), "net": queue.Queue()}
+_queues = {"cpu": queue.Queue(), "net": queue.Queue(), "live": queue.Queue()}
 _live: dict[str, dict] = {}  # прогресс держим в памяти, чтобы не дёргать диск
 _cancel: set[str] = set()
 _handlers: dict[str, tuple] = {}
@@ -108,13 +108,13 @@ def recover() -> None:
             _queues[_handlers[j["kind"]][1]].put(j["id"])
 
 
-def start(scheduler=None) -> None:
+def start(scheduler=None, slow=None) -> None:
     global _started
     if _started:
         return
     _started = True
     recover()
-    for lane in ("cpu", "net", "net"):
+    for lane in ("cpu", "net", "net", "live", "live"):
         threading.Thread(target=_run, args=(lane,), daemon=True).start()
     if scheduler:
         def tick():
@@ -125,3 +125,9 @@ def start(scheduler=None) -> None:
                     log.exception("Планировщик")
                 time.sleep(10)
         threading.Thread(target=tick, daemon=True).start()
+    if slow:
+        def crawl():
+            while True:
+                time.sleep(60)
+                slow()
+        threading.Thread(target=crawl, daemon=True).start()

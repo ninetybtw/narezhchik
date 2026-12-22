@@ -4,13 +4,13 @@ const text = (y, size = 104) => ({ style: 'bold', font: 'montserrat', size, colo
 const seam = 950 / 1920;
 export const LOOKS = [
   { name: 'Вебка + фон', hint: 'Разговорные стримы: стример сверху, снизу залипалка, надпись на стыке', needs: 'fon', set: {
-    layout: 'fon', split: { ratio: seam, pos: 'top' }, fon: { room: 200 }, hook: { ...text((950 + 100) / 1920, 96), dur: 0 },
+    layout: 'fon', punch: { on: true }, split: { ratio: seam, pos: 'top' }, fon: { room: 200 }, hook: { ...text((950 + 100) / 1920, 96), dur: 0 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 112, color: '#ffffff', accent: GOLD, upper: true, y: (950 - 85) / 1920 } } },
   { name: 'Вебка + игра', hint: 'Игровые стримы: обведи вебку, остальное займёт игра', set: {
-    layout: 'split', split: { ratio: 0.4, pos: 'top' }, hook: { ...text(0.45, 96), dur: 0 },
+    layout: 'split', punch: { on: true }, split: { ratio: 0.4, pos: 'top' }, hook: { ...text(0.45, 96), dur: 0 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 112, color: '#ffffff', accent: GOLD, upper: true, y: 0.72 } } },
   { name: 'Игра крупно', hint: 'Игра занимает 70% кадра: подходит заказчикам с требованием от 60%', set: {
-    layout: 'split', split: { ratio: 0.3, pos: 'top' }, hook: { ...text(0.355, 90), dur: 3 },
+    layout: 'split', punch: { on: true }, split: { ratio: 0.3, pos: 'top' }, hook: { ...text(0.355, 90), dur: 3 },
     captions: { on: true, style: 'karaoke', font: 'montserrat', size: 108, color: '#ffffff', accent: GOLD, upper: true, y: 0.72 } } },
   { name: 'Размытый фон', hint: 'Подходит любому видео: кадр целиком, по краям размытие', set: {
     layout: 'blur', zoom: 1.25, hook: { style: 'box', font: 'rubik', size: 84, color: '#111111', box_color: '#ffffff', accent: '#e0312d', y: 0.14, dur: 0 },

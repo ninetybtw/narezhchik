@@ -14,12 +14,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import banners, brain, captions, chat, config, db, fon, jobs, media, overlays, profanity, render, rules, story, tasks, transcribe
+from . import banners, brain, captions, chat, config, db, desk, faces, fon, jobs, live, media, notify, overlays, profanity, render, rules, story, tasks, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
 SECRET_KEYS = ("google_client_id", "google_client_secret", "tiktok_client_key", "tiktok_client_secret", "fb_app_id",
-               "fb_app_secret", "anthropic_key")
+               "fb_app_secret", "anthropic_key", "tg_token")
 _oauth: dict[str, dict] = {}
 
 
@@ -29,7 +29,7 @@ async def lifespan(_):
         raise RuntimeError("Чтобы открыть программу в сеть, задай пароль в NAREZCHIK_PASSWORD")
     db.connect()
     config.ffmpeg()  # до фоновых потоков: может поменять PATH
-    jobs.start(tasks.scheduler)
+    jobs.start(tasks.scheduler, tasks.slow_tick)
     yield
 
 
@@ -57,6 +57,7 @@ async def guard(req: Request, call_next):
 
 @app.exception_handler(PublishError)
 @app.exception_handler(brain.BrainError)
+@app.exception_handler(notify.NotifyError)
 @app.exception_handler(media.MediaError)
 async def friendly(_, e):
     return JSONResponse({"detail": str(e)}, 400)
@@ -92,7 +93,7 @@ def split_name(name: str, allowed: set[str]) -> tuple[str, str]:
 @app.get("/api/sources")
 def sources():
     keys = ("id", "title", "status", "error", "duration", "width", "height", "has_audio", "transcript", "transcript_error",
-            "url", "created", "parent")
+            "url", "created", "parent", "streamer", "live")
     counts: dict[str, int] = {}
     for c in db.all("clips"):
         counts[c["source_id"]] = counts.get(c["source_id"], 0) + 1
@@ -100,9 +101,10 @@ def sources():
 
 
 @app.put("/api/sources/upload")
-async def upload_source(req: Request, name: str, transcribe: bool = False):
+async def upload_source(req: Request, name: str, transcribe: bool = False, streamer: str = ""):
     title, ext = split_name(name, media.VIDEO_EXT - {".gif"})
-    s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe})
+    s = db.insert("sources", {"title": title, "status": "uploading", "file": f"source{ext}", "want_text": transcribe,
+                              "streamer": known_streamer(streamer)})
     folder = tasks.src_dir(s["id"])
     folder.mkdir(parents=True)
     try:
@@ -121,12 +123,18 @@ def url_source(body: dict = Body()):
     url = str(body.get("url") or "").strip()
     if urlparse(url).scheme not in ("http", "https"):
         raise HTTPException(400, "Вставь ссылку, которая начинается с https://")
+    who = known_streamer(body.get("streamer"))
+    if body.get("live"):
+        if any(s["status"] == "live" and s.get("url") == url for s in db.all("sources")):
+            raise HTTPException(409, "Этот эфир уже записывается")
+        name = (db.get("streamers", who) or {}).get("name") if who else live.twitch_login(url)
+        return tasks.start_live(url, f"{name or url}, эфир {time.strftime('%d.%m %H:%M')}", who, bool(body.get("transcribe")))
     a, b = body.get("from"), body.get("to")
     if a is not None and b is not None and b <= a:
         raise HTTPException(400, "Конец фрагмента должен быть позже начала")
     s = db.insert("sources", {"title": url, "url": url, "status": "queued", "cut_from": a, "cut_to": b,
                               "want_text": bool(body.get("transcribe")),
-                              "want_chat": bool(body.get("chat"))})
+                              "want_chat": bool(body.get("chat")), "streamer": who})
     tasks.src_dir(s["id"]).mkdir(parents=True)
     jobs.add("download", s["id"], url, transcribe=bool(body.get("transcribe")), chat=bool(body.get("chat")))
     return s
@@ -139,14 +147,16 @@ def retry_source(id: str):
     if not db.claim("sources", id, "error", "queued"):
         raise HTTPException(409, "Это видео уже обрабатывается")
     db.update("sources", id, error=None)
-    kind = "story" if s.get("story") else "analyze" if s.get("file") else "download"
+    if s.get("live") and not s.get("file"):
+        db.update("sources", id, status="live")
+    kind = "live" if s.get("live") and not s.get("file") else "story" if s.get("story") else "analyze" if s.get("file") else "download"
     jobs.add(kind, id, s["title"], transcribe=bool(s.get("want_text")), chat=bool(s.get("want_chat")))
 
 
 @app.get("/api/sources/{id}")
 def source(id: str):
     s = need("sources", id)
-    return {**s, "wave": wave_of(id, 0, s.get("duration") or 0), "clips": db.all("clips", source_id=id)}
+    return {**s, "who": tasks.streamer_of(s) or None, "wave": wave_of(id, 0, s.get("duration") or 0), "clips": [{**c, "settings": render.merge(render.DEFAULTS, c["settings"])} for c in db.all("clips", source_id=id)]}
 
 
 def wave_of(id: str, a: float, b: float, points: int = 1200) -> list[float]:
@@ -171,6 +181,8 @@ def delete_source(id: str):
     for c in db.all("clips", source_id=id):
         delete_clip(c["id"])
     jobs.cancel_ref(id)
+    if db.get("sources", id)["status"] == "live":
+        live.stop(id)
     db.delete("sources", id)
     shutil.rmtree(tasks.src_dir(id), ignore_errors=True)
 
@@ -181,6 +193,62 @@ def start_transcribe(id: str):
     if s.get("transcript") != "running":
         db.update("sources", id, transcript="running")
         jobs.add("transcribe", id, s["title"])
+
+
+def known_streamer(id) -> str | None:
+    return id if id and db.get("streamers", str(id)) else None
+
+
+@app.patch("/api/sources/{id}")
+def patch_source(id: str, body: dict = Body()):
+    need("sources", id)
+    ch = {}
+    if "streamer" in body:
+        ch["streamer"] = known_streamer(body["streamer"])
+    if str(body.get("title") or "").strip():
+        ch["title"] = str(body["title"]).strip()[:160]
+    return db.update("sources", id, **ch)
+
+
+@app.post("/api/sources/{id}/stop")
+def stop_live(id: str):
+    """Останавливает запись: то, что записано, станет обычным видео."""
+    s = need("sources", id)
+    if s["status"] != "live":
+        raise HTTPException(409, "Эфир сейчас не записывается")
+    live.stop(id)
+    if s.get("streamer"):
+        db.update("streamers", s["streamer"], hold=True)  # этот же эфир сам снова не начнём
+
+
+@app.post("/api/sources/{id}/face")
+def find_face(id: str, body: dict = Body()):
+    s = need("sources", id)
+    if s["status"] != "ready":
+        raise HTTPException(400, "Запись ещё не готова")
+    box = faces.find(tasks.src_file(s), s["duration"], max(0.3, min(3.0, float(body.get("aspect") or 1.14))))
+    if not box:
+        raise HTTPException(400, "Лицо не нашлось. Обведи вебку мышкой")
+    return {"face": box}
+
+
+@app.post("/api/sources/{id}/drop")
+def drop_moment(id: str, body: dict = Body()):
+    """Момент в брак, с причиной. По этим решениям потом подбирается порог."""
+    s = need("sources", id)
+    if body.get("reason") not in desk.REASONS:
+        raise HTTPException(400, "Выбери причину")
+    left, gone = [], None
+    for m in s.get("moments") or []:
+        if gone is None and abs(m["start"] - float(body["start"])) < 0.01:
+            gone = m
+        else:
+            left.append(m)
+    if not gone:
+        raise HTTPException(404, "Такого момента уже нет")
+    desk.decide(id, gone, False, body["reason"])
+    db.update("sources", id, moments=left)
+    return left
 
 
 @app.put("/api/sources/{id}/chat")
@@ -256,6 +324,7 @@ def change_story(id: str, body: dict = Body()):
 
 def story_spec(parent: dict, body: dict) -> dict:
     spec = story.check_spec(body, parent["duration"])
+    spec["rubric"] = str(body.get("rubric") or "")[:80]
     if len(spec["parts"]) < 2:
         raise HTTPException(400, "Для истории нужно хотя бы два куска")
     st = render.merge(render.DEFAULTS, body.get("settings"))
@@ -303,7 +372,9 @@ def make_clips(id: str, body: dict = Body()):
     s = need("sources", id)
     if s["status"] != "ready":
         raise HTTPException(400, "Видео ещё обрабатывается")
+    who = tasks.streamer_of(s)
     settings = render.merge(render.DEFAULTS, body.get("settings"))
+    settings = desk.dress(settings, who)
     settings["captions"]["chunks"] = None
     back = db.get("fons", settings["fon"]["id"]) if settings["fon"]["id"] else None
     n = len(db.all("clips", source_id=id))
@@ -313,8 +384,13 @@ def make_clips(id: str, body: dict = Body()):
         st = render.merge(settings, {"hook": {"text": m["card"]}} if m.get("card") else {})
         if back and back.get("duration"):  # у каждого ролика свой кусок фона
             st["fon"]["start"] = round(random.uniform(0, max(0, back["duration"] - (b - a))), 1)
-        out.append(db.insert("clips", {"source_id": id, "title": f"Ролик {n + i + 1}", "start": a, "end": b,
-                                       "settings": st, "status": "draft", "description": ""}))
+        if body.get("vary"):
+            st = desk.vary(st, [c["settings"] for c in out[-3:]])
+        known = next((k for k in s.get("moments") or [] if abs(k["start"] - float(m.get("was") or m["start"])) < 0.01), None)
+        if known:
+            desk.decide(id, known, True)
+        out.append(db.insert("clips", {"source_id": id, "title": f"Ролик {n + i + 1}", "start": a, "end": b, "settings": st,
+                                       "status": "draft", "description": who.get("description") or ""}))
     return out
 
 
@@ -446,8 +522,32 @@ def check(body: dict = Body()):
     hook = st["hook"]["text"].replace("*", " ")
     if any(profanity.is_bad(w, tasks.bad_words()) for w in hook.split()):
         out.append({"ok": False, "text": "В тексте на экране мат: за это режут показы"})
-    return {"checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
+    if b and st["banner"]["mode"] == "pause" and pause and pause[1] > 6:
+        out.append({"ok": None, "text": f"Баннер идёт {pause[1]:.0f} сек, зрители могут уйти: спроси файл покороче"})
+    if b and tasks.streamer_of(src).get("no_banner"):
+        out.append({"ok": False, "text": f"Программа стримера {tasks.streamer_of(src)['name']} не платит за ролики с чужой рекламой"})
+    if src and st["profile"] and desk.sent_before(src["id"], clip, st["profile"], str(body.get("id") or "")):
+        out.append({"ok": False, "text": "Этот момент уже отдавали этому заказчику"})
+    return {"punches": tasks.punches({**clip, "source_id": src["id"]}) if src and st["punch"]["on"] else [], "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
             "solid": tasks.solid_of(b, st)[0]}
+
+
+@app.post("/api/clips/{id}/copy")
+def copy_clip(id: str, body: dict = Body()):
+    """Тот же ролик ещё для одного заказчика."""
+    c = need("clips", id)
+    p = rules.get(body.get("profile"))
+    st = render.merge(render.DEFAULTS, c["settings"])
+    st["profile"] = p["id"] if p else None
+    return db.insert("clips", {"source_id": c["source_id"], "title": f"{c['title']}, {p['name'] if p else 'копия'}"[:160], "start": c["start"], "end": c["end"],
+                               "settings": st, "status": "draft", "description": c.get("description", "")})
+
+
+@app.post("/api/clips/{id}/export")
+def export_clip(id: str):
+    """Складывает ролик и памятку в папку с датой."""
+    c, p = ready_file(id)
+    return {"folder": str(desk.export(c, p, tasks.clip_file(id, True) if c.get("clean") else None))}
 
 
 @app.post("/api/render")
@@ -591,6 +691,120 @@ def fon_media(id: str, poster: bool = False):
     return FileResponse(config.FONS / (f"{id}.jpg" if poster else f["file"]))
 
 
+# ---------- звуки ----------
+@app.get("/api/sfx")
+def sfx_list():
+    return db.all("sfx")
+
+
+@app.put("/api/sfx/upload")
+async def upload_sfx(req: Request, name: str):
+    title, ext = split_name(name, {".mp3", ".wav", ".ogg", ".m4a"})
+    file = f"{secrets.token_hex(6)}{ext}"
+    await save_body(req, config.SFX / file)
+    if not len(media.loudness(config.SFX / file)):
+        (config.SFX / file).unlink(missing_ok=True)
+        raise HTTPException(400, "В файле нет звука")
+    return db.insert("sfx", {"name": title, "file": file})
+
+
+@app.delete("/api/sfx/{id}")
+def delete_sfx(id: str):
+    f = need("sfx", id)
+    db.delete("sfx", id)
+    (config.SFX / f["file"]).unlink(missing_ok=True)
+
+
+@app.get("/media/sfx/{id}")
+def sfx_media(id: str):
+    return FileResponse(config.SFX / need("sfx", id)["file"])
+
+
+# ---------- стримеры ----------
+@app.get("/api/streamers")
+def streamers():
+    return db.all("streamers")
+
+
+@app.post("/api/streamers")
+def new_streamer(body: dict = Body()):
+    return db.insert("streamers", streamer_body({"name": "", **body}))
+
+
+def streamer_body(body: dict) -> dict:
+    try:
+        c = desk.clean_streamer(body)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, "Проверь числа и рамки в карточке стримера") from e
+    if "name" in c and not c["name"]:
+        raise HTTPException(400, "Впиши имя стримера")
+    if c.get("url") and urlparse(c["url"]).scheme not in ("http", "https"):
+        raise HTTPException(400, "Ссылка на канал должна начинаться с https://")
+    if c.get("watch") and not c.get("url", "x"):
+        raise HTTPException(400, "Чтобы следить за эфирами, нужна ссылка на канал")
+    return c
+
+
+@app.patch("/api/streamers/{id}")
+def edit_streamer(id: str, body: dict = Body()):
+    need("streamers", id)
+    return db.update("streamers", id, **streamer_body(body))
+
+
+@app.delete("/api/streamers/{id}")
+def delete_streamer(id: str):
+    need("streamers", id)
+    db.delete("streamers", id)
+
+
+@app.get("/api/streamers/{id}/videos")
+def streamer_videos(id: str):
+    """Последние записи канала, чтобы выбрать их галочками."""
+    s = need("streamers", id)
+    if not s.get("url"):
+        raise HTTPException(400, "Впиши ссылку на канал в карточку стримера")
+    have = {x.get("url") for x in db.all("sources")}
+    return [{**v, "have": v["url"] in have} for v in tasks.channel_videos(s["url"])]
+
+
+# ---------- отбор, рубрики, проверка системы ----------
+@app.get("/api/tuning")
+def tuning():
+    return desk.tuning()
+
+
+@app.post("/api/rubric")
+def rubric(body: dict = Body()):
+    s = need("sources", str(body.get("source_id") or ""))
+    who, t = tasks.streamer_of(s), str(body.get("rubric") or "")
+    return {"title": story.rubric(t, who.get("name") or "", body.get("counter"), desk.series_day(who.get("id"), t))}
+
+
+@app.get("/api/doctor")
+def doctor():
+    return desk.doctor()
+
+
+@app.get("/api/storage")
+def storage():
+    return desk.storage()
+
+
+@app.post("/api/storage/clean")
+def clean_storage(body: dict = Body()):
+    days = int(body.get("days") or 0)
+    if days < 1:
+        raise HTTPException(400, "Укажи, старше скольких дней")
+    return {"count": tasks.forget_old(days)}
+
+
+@app.post("/api/telegram")
+def connect_telegram():
+    if not db.setting("tg_token"):
+        raise HTTPException(400, "Сначала сохрани токен бота")
+    return {"name": notify.connect()}
+
+
 # ---------- заказчики ----------
 @app.get("/api/advertisers")
 def advertisers():
@@ -643,12 +857,17 @@ def parse_advertiser(body: dict = Body()):
 
 @app.get("/api/templates")
 def template_list():
-    return db.all("templates")
+    return [{**t, "settings": frameless(t["settings"])} for t in db.all("templates")]
+
+
+def frameless(settings: dict) -> dict:
+    """Рамки вебки и чужой рекламы у каждой записи свои: в шаблон они не входят."""
+    return render.merge(render.DEFAULTS, {**settings, "ads": [], "split": {**settings.get("split", {}), "face": render.DEFAULTS["split"]["face"]}})
 
 
 @app.post("/api/templates")
 def save_template(body: dict = Body()):
-    st = render.merge(render.DEFAULTS, body["settings"])
+    st = frameless(body["settings"])
     st["captions"]["chunks"], st["hook"]["text"] = None, ""
     return db.insert("templates", {"name": str(body["name"]).strip()[:80] or "Без названия", "settings": st})
 
@@ -663,7 +882,9 @@ def delete_template(id: str):
 def meta():
     return {"profiles": rules.cards(), "defaults": render.DEFAULTS, "overlays": overlays.STYLES, "key": banners.KEY,
             "fon_modes": fon.MODES, "fon_palettes": sorted(fon.PALETTES), "bad_words": db.setting("bad_words", ""),
-            "judge_rules": db.setting("judge_rules", ""), "twitch_tool": bool(tasks.twitch_tool()),
+            "judge_rules": db.setting("judge_rules", ""), "threshold": db.setting("threshold", 60), "reasons": desk.REASONS,
+            "rubrics": db.setting("rubrics", story.RUBRICS), "keep_days": db.setting("keep_days", 0), "tg": bool(db.setting("tg_chat")),
+            "punch": render.PUNCH, "twitch_tool": bool(tasks.twitch_tool()),
             "claude": {"models": {k: v[0] for k, v in brain.MODELS.items()}, "model": db.setting("claude_model", "claude-opus-5-6"),
                        "spent": db.setting("claude_spent", 0)}, "models": transcribe.MODELS, "safe": rules.SAFE,
             "model": db.setting("whisper_model", "small"), "language": db.setting("language", "ru"),
@@ -679,6 +900,16 @@ def save_settings(body: dict = Body()):
         db.set_setting("whisper_model", body["whisper_model"])
     if body.get("claude_model") in brain.MODELS:
         db.set_setting("claude_model", body["claude_model"])
+    if "threshold" in body:
+        db.set_setting("threshold", max(0, min(100, int(body["threshold"]))))
+    if "keep_days" in body:
+        db.set_setting("keep_days", max(0, min(365, int(body["keep_days"] or 0))))
+    if "rubrics" in body:
+        lines = [x.strip()[:80] for x in body["rubrics"] if x.strip()][:30]
+        for x in lines:
+            if set(re.findall(r"{(\w+)}", x)) - {"name", "day", "delta", "last"}:
+                raise HTTPException(400, "В рубрике можно писать {name}, {delta}, {last} и {day}")
+        db.set_setting("rubrics", lines or story.RUBRICS)
     for k in ("bad_words", "judge_rules"):
         if k in body:
             db.set_setting(k, str(body[k] or "")[:3000])

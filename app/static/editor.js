@@ -12,7 +12,7 @@ const LAYOUTS = { blur: 'Размытый фон', crop: 'На весь экра
 export async function editor(root, id, meta, clipId) {
   let src = await api('GET', `/api/sources/${id}`);
   let banners = await api('GET', '/api/banners'), templates = await api('GET', '/api/templates');
-  let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready');
+  let fons = (await api('GET', '/api/fons')).filter(f => f.status === 'ready'), sfx = await api('GET', '/api/sfx'), people = await api('GET', '/api/streamers'), vary = localStorage.vary === '1';
   await fontsReady;
   let clip = null, peeked = null, building = null, tab = 'frame', checks = { checks: [], windows: [] }, picked = new Set(src.moments.map((_, i) => i));
   let len = { min_len: 20, max_len: 45, count: 10 }, zoomWave = [];
@@ -27,7 +27,7 @@ export async function editor(root, id, meta, clipId) {
   const right = h('section', { class: 'right' }, el.bar, el.tabs, el.panel);
 
   fill(root, video,
-    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration))),
+    h('div', { class: 'src-head' }, h('a', { href: '#/', class: 'back' }, 'Все видео'), h('h1', {}, src.title), h('span', { class: 'mute' }, time(src.duration)), !src.story && h('label', { class: 'who' }, 'Стример ', h('select', { onchange: act(async e => { await api('PATCH', `/api/sources/${id}`, { streamer: e.target.value || null }); await reload(true); }) }, h('option', { value: '' }, 'не указан'), people.map(x => h('option', { value: x.id, selected: x.id === src.streamer }, x.name))))),
     h('div', { class: 'tape-wrap' }, el.tape),
     h('div', { class: 'work' }, h('div', { class: 'side' }, el.left, el.checks), stageBox, right));
 
@@ -39,6 +39,7 @@ export async function editor(root, id, meta, clipId) {
       playBtn.textContent = stage.playing ? 'Пауза' : 'Смотреть'; drawTape(); drawZoom(); },
   });
 
+  stage.punchCfg = meta.punch;
   // ---------- сохранение ----------
   const save = debounce(async () => {
     const c = clip, body = { settings: { ...c.settings, captions: { ...c.settings.captions } } };
@@ -48,8 +49,8 @@ export async function editor(root, id, meta, clipId) {
   const check = debounce(async () => {
     const c = clip;
     if (!c) return;
-    const r = await api('POST', '/api/check', { settings: c.settings, start: c.start, end: c.end, source_id: id }).catch(() => null);
-    if (r && c === clip) { checks = r; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
+    const r = await api('POST', '/api/check', { id: c.id, settings: c.settings, start: c.start, end: c.end, source_id: id }).catch(() => null);
+    if (r && c === clip) { checks = r; stage.punches = r.punches; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
   }, 120);
   function touched() { save(); check(); }
 
@@ -60,7 +61,7 @@ export async function editor(root, id, meta, clipId) {
     stageBox.classList.toggle('empty', !c); right.classList.toggle('empty', !c); el.checks.hidden = !c;
     peeked = null;
     if (!c) { stage.s = null; stage.clip = null; list(); return; }
-    stage.chunks = []; stage.pause = null; stage.windows = []; stage.overlays = src.overlays || [];
+    stage.chunks = []; stage.pause = null; stage.windows = []; stage.punches = []; stage.overlays = src.overlays || [];
     stage.setClip(c);
     stage.setBanner(banners.find(b => b.id === c.settings.banner.id) || null);
     stage.setFon(fons.find(f => f.id === c.settings.fon.id) || null);
@@ -170,11 +171,38 @@ export async function editor(root, id, meta, clipId) {
     stage.setClip({ start: m.start, end: m.end, settings: merge(meta.defaults, {}) });
     stage.toggle();
   }
+  async function dropMoment(m, reason) {
+    if (!reason) return;
+    const i = src.moments.indexOf(m), keep = new Set([...picked].map(k => src.moments[k]));
+    src.moments = src.moments.filter(x => x !== m);
+    await api('POST', `/api/sources/${id}/drop`, { start: m.start0 ?? m.start, reason });
+    picked = new Set(src.moments.flatMap((x, k) => keep.has(x) ? [k] : []));
+    document.activeElement?.blur();
+    if (peeked === m) { stage.stop(); peeked = null; if (src.moments.length) peek(src.moments[Math.min(i, src.moments.length - 1)]); }
+    list(); drawTape();
+  }
+  function nudge(k, d) {
+    const m = peeked, v = Math.round((m[k] + d) * 100) / 100;
+    if (k === 'start' ? v < 0 || v > m.end - 1 : v > src.duration || v < m.start + 1) return;
+    m.start0 ??= m.start; m[k] = v; stage.stop();
+    stage.setClip({ start: m.start, end: m.end, settings: stage.s });
+    if (k === 'end') stage.seek(stage.length - 1.5);
+    list(); drawTape();
+  }
+  function keys(e) { // разбор моментов с клавиатуры
+    if (building || ((clip || src.clips.length) && !src.showMoments) || !src.moments.length || e.ctrlKey || e.metaKey || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    const i = src.moments.indexOf(peeked), key = e.code;
+    if (key === 'ArrowDown' || key === 'ArrowUp') { e.preventDefault(); peek(src.moments[Math.min(src.moments.length - 1, Math.max(0, i + (key === 'ArrowDown' ? 1 : -1)))]); list(); document.querySelector('#moments .on')?.scrollIntoView({ block: 'nearest' }); }
+    else if (key === 'Space' && e.target !== canvas) { e.preventDefault(); if (i >= 0) stage.toggle(); else peek(src.moments[0]); list(); }
+    else if (key === 'KeyA' && i >= 0) { picked.has(i) ? picked.delete(i) : picked.add(i); list(); drawTape(); }
+    else if (key === 'KeyX' && i >= 0) { const s = document.querySelector('#moments .on .drop-why'); s?.focus(); s?.showPicker?.(); }
+  }
+  addEventListener('keydown', keys);
   // ---------- истории ----------
   function build(spec, title) {
-    const chosen = src.clips.length ? src.clips : src.moments.map((m, i) => ({ ...m, off: !picked.has(i) }));
+    const chosen = src.clips.length && !src.showMoments ? src.clips : src.moments.map((m, i) => ({ ...m, off: !picked.has(i) }));
     building = storyForm({
-      spec, title, parent: src,
+      spec, title, parent: src, rubrics: meta.rubrics,
       candidates: chosen.map(c => ({ start: c.start, end: c.end, label: c.title || c.text || '', on: !c.off })),
       play: p => peek({ start: p.start, end: p.end }),
       close: () => { building = null; if (!clip && src.clips.length) open(src.clips[0]); else list(); },
@@ -189,7 +217,7 @@ export async function editor(root, id, meta, clipId) {
   }
   async function rebuild() {
     const parent = await api('GET', `/api/sources/${src.parent}`).catch(() => { throw new Error('Исходное видео удалено, историю уже не пересобрать'); });
-    building = storyForm({ spec: src.story, title: '', parent, edit: true, candidates: src.story.parts.map(p => ({ ...p, label: '', on: true })),
+    building = storyForm({ spec: src.story, title: '', parent, edit: true, rubrics: meta.rubrics, candidates: src.story.parts.map(p => ({ ...p, label: '', on: true })),
       close: () => { building = null; list(); },
       submit: async body => { await save.flush(); await api('PUT', `/api/sources/${id}/story`, { ...body, settings: { ads: src.story.ads, split: { face: src.story.cam || [0, 0, 1, 1] }, layout: src.story.cam ? 'split' : 'blur' } });
         dispatchEvent(new Event('jobs')); toast('Пересобираю историю'); location.hash = '#/'; } });
@@ -206,11 +234,15 @@ export async function editor(root, id, meta, clipId) {
     const how = ['громкости', src.transcript === 'ready' && 'речи', src.chat && 'реакциям чата'].filter(Boolean);
     return [h('h2', {}, 'Яркие моменты'),
       h('p', { class: 'mute' }, src.has_audio || src.chat ? `Нашли по ${how.join(how.length > 2 ? ', ' : ' и ')}.` : 'В видео нет звука, поэтому куски взяты подряд.'),
-      h('div', { class: 'items' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
+      h('div', { class: 'items', id: 'moments' }, src.moments.map((m, i) => h('div', { class: 'item' + (peeked === m ? ' on' : '') },
         h('input', { type: 'checkbox', checked: picked.has(i), 'aria-label': `Взять ${time(m.start)}`, onchange: e => { e.target.checked ? picked.add(i) : picked.delete(i); e.target.blur(); list(); drawTape(); } }),
-        h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`),
+        h('button', { class: 'peek', title: 'Посмотреть', onclick: () => { peek(m); list(); } }, h('b', {}, `${time(m.start)} – ${time(m.end)}`), m.why?.length ? h('span', { class: 'why' }, m.why.join(', ')) : null,
           h('small', {}, m.reject ? `Не брать: ${m.reject}` : m.reason || m.text || `пик на ${time(m.peak)}`), m.eyes && !m.reject && h('small', { class: 'warnt' }, 'Проверь картинку: из текста не видно, что случилось')),
-        h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100`, style: `--v:${m.score}%` })))),
+        h('span', { class: 'heat', title: `Сила момента: ${m.score} из 100`, style: `--v:${m.score}%` }),
+        h('select', { class: 'drop-why', 'aria-label': 'Отбросить момент', title: 'Отбросить (X)', onchange: act(async e => { await dropMoment(m, e.target.value); }) }, h('option', { value: '' }, '✕'), Object.entries(meta.reasons).map(([k, t]) => h('option', { value: k }, t)))))),
+      src.moments.length ? h('p', { class: 'mute keys' }, 'Клавиши: стрелки — выбрать, пробел — смотреть, A — взять или снять, X — отбросить') : null,
+      peeked && h('div', { class: 'row nudge' }, [['start', 'Начало'], ['end', 'Конец']].map(([k, t]) => h('span', {}, t, [-.5, .5].map(d => h('button', { onclick: () => nudge(k, d) }, d < 0 ? '−0,5' : '+0,5'))))),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: vary, onchange: e => { vary = e.target.checked; localStorage.vary = vary ? '1' : '0'; e.target.blur(); } }), 'Разный стиль у каждого ролика'),
       h('button', { class: 'main', disabled: !n, onclick: act(() => create([...picked].sort((a, b) => a - b).map(i => src.moments[i]))) }, n ? `Создать ${plural(n, 'ролик', 'ролика', 'роликов')}` : 'Отметь моменты'),
       n > 1 && h('button', { onclick: () => build() }, 'Склеить в историю'),
       src.transcript === 'ready' && h('button', { disabled: src.judging, onclick: act(async () => { await api('POST', `/api/sources/${id}/judge`); src.judging = true; dispatchEvent(new Event('jobs')); list(); }) }, src.judging ? 'Claude читает…' : 'Оценить с Claude'),
@@ -232,7 +264,7 @@ export async function editor(root, id, meta, clipId) {
   }
   async function create(moments) {
     const base = clip ? { settings: clip.settings } : templates.length ? { settings: templates.at(-1).settings } : {};
-    const made = await api('POST', `/api/sources/${id}/clips`, { moments: moments.map(m => ({ start: m.start, end: m.end, card: m.card })), ...base });
+    const made = await api('POST', `/api/sources/${id}/clips`, { moments: moments.map(m => ({ start: m.start, end: m.end, card: m.card, was: m.start0 })), ...base, vary });
     src.clips.push(...made); src.showMoments = false;
     await open(src.clips.find(c => c.id === made[0].id));
   }
@@ -254,6 +286,7 @@ export async function editor(root, id, meta, clipId) {
         h('div', { class: 'row' },
           h('button', { class: 'main', disabled: busy, onclick: act(() => render([clip.id])) }, busy ? 'Собирается' : s === 'done' ? 'Собрать заново' : 'Собрать ролик'),
           s === 'done' ? h('a', { class: 'btn', href: `/media/clip/${clip.id}/download` }, 'Скачать') : null,
+          s === 'done' ? h('button', { onclick: act(async () => { const x = await api('POST', `/api/clips/${clip.id}/export`); toast(`Ролик и памятка лежат в ${x.folder}`); }) }, 'В папку') : null,
           s === 'done' && clip.clean ? h('a', { class: 'btn', href: `/media/clip/${clip.id}/download?clean=true` }, 'Без мата') : null,
           h('button', { class: 'quiet danger', onclick: act(async () => { if (!confirm(`Удалить «${clip.title}»?`)) return; const c = clip; save.flush(); await api('DELETE', `/api/clips/${c.id}`); src.clips = src.clips.filter(k => k !== c); clip = null; await open(src.clips[0] || null); }) }, 'Удалить')),
         clip.error ? h('p', { class: 'err' }, clip.error) : '');
@@ -282,12 +315,16 @@ export async function editor(root, id, meta, clipId) {
       frame: () => [choice(LAYOUTS, s, 'layout', () => { if (s.layout === 'fon' && !stage.fon && fons[0]) pickFon(fons[0]); }),
         s.layout === 'blur' && range('Приближение', s, 'zoom', 1, Math.max(1.05, src.width / src.height * 16 / 9), .01, v => '×' + v.toFixed(2)),
         s.layout === 'fon' && fonPanel(s.fon),
-        ['split', 'fon', 'cam'].includes(s.layout) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true)],
+        ['split', 'fon', 'cam'].includes(s.layout) && [h('p', { class: 'mute' }, 'Обведи вебку:'), rects([s.split.face], true),
+          h('div', { class: 'row' }, !src.story && h('button', { onclick: act(async () => { const c = clip, top = s.layout === 'cam' ? 1 : s.split.ratio, x = await api('POST', `/api/sources/${id}/face`, { aspect: 1080 / (1920 * top) }); if (c !== clip) return; s.split.face = x.face; touched(); panel(); }) }, 'Найти лицо'), remember({ face: s.split.face }))],
         ['split', 'fon'].includes(s.layout) && [range('Высота вебки', s.split, 'ratio', .2, .7, .01, pct), choice({ top: 'Вебка сверху', bottom: 'Вебка снизу' }, s.split, 'pos')],
         (s.layout === 'crop' || s.layout === 'split' || (s.layout === 'blur' && s.zoom > 1)) && range('Что в центре кадра', s, 'crop_x', 0, 1, .01, v => v < .47 ? 'левее' : v > .53 ? 'правее' : 'центр'),
         !src.story && h('details', { open: s.ads.length > 0 }, h('summary', {}, s.ads.length ? `Чужая реклама закрыта: ${s.ads.length}` : 'Закрыть чужую рекламу'),
           h('p', { class: 'mute' }, 'Обведи баннеры, которые висят на записи: в ролике они будут размыты.'), rects(s.ads, false),
-          s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
+          s.ads.length ? remember({ ads: s.ads }) : null, s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
+        toggle('Приближать на сильных фразах', s.punch, 'on', panel), s.punch.on && h('p', { class: 'mute' }, checks.punches?.length ? `Приближу ${plural(checks.punches.length, 'раз', 'раза', 'раз')}: ${checks.punches.map(t => time(t)).join(', ')}` : 'Резких мест в этом куске пока не видно.'),
+        s.punch.on && (sfx.length ? h('label', { class: 'field' }, h('span', {}, 'Звук на приближении'), h('select', { onchange: e => { s.sfx.id = e.target.value || null; touched(); } }, h('option', { value: '' }, 'Без звука'), sfx.map(x => h('option', { value: x.id, selected: x.id === s.sfx.id }, x.name)))) : h('p', { class: 'mute' }, 'Звуки для приближения можно загрузить в «Материалах».')),
+        toggle('Полоса прогресса', s.bar, 'on', panel), s.bar.on && color('Цвет полосы', s.bar, 'color'),
         range('Скорость', s, 'speed', .75, 2, .05, v => '×' + v.toFixed(2), () => { trim(); }),
         range('Громкость исходника', s, 'volume', 0, 2, .05, pct),
         toggle('Выровнять громкость ролика', s, 'loud'),
@@ -306,7 +343,11 @@ export async function editor(root, id, meta, clipId) {
     return h('div', { class: 'profile' }, h('label', { class: 'field' }, h('span', {}, 'Для кого ролик'),
       h('select', { onchange: e => applyProfile(meta.profiles.find(x => x.id === e.target.value)) }, h('option', { value: '' }, 'Без заказчика'),
         meta.profiles.map(x => h('option', { value: x.id, selected: x.id === s_profile() }, x.name)))),
-      p && h('p', { class: 'mute' }, [p.rate, p.note, p.contact && `Связь: ${p.contact}`, p.case && 'Сайт с кейсами: TikTok такую рекламу запрещает, аккаунт могут снести'].filter(Boolean).map(t => t.replace(/\.$/, '')).join('. ') + '.'), p && h('p', { class: 'mute' }, p.checked ? `Правила сверены ${p.checked}. ` : `Правила ещё не сверяли (${p.source}). `, h('a', { href: '#/clients' }, 'Карточка заказчика')));
+      p && h('p', { class: 'mute' }, [p.rate, p.note, p.contact && `Связь: ${p.contact}`, p.case && 'Сайт с кейсами: TikTok такую рекламу запрещает, аккаунт могут снести'].filter(Boolean).map(t => t.replace(/\.$/, '')).join('. ') + '.'), p && h('p', { class: 'mute' }, p.checked ? `Правила сверены ${p.checked}. ` : `Правила ещё не сверяли (${p.source}). `, h('a', { href: '#/clients' }, 'Карточка заказчика')), p && h('label', { class: 'field' }, h('span', {}, 'Собрать этот же ролик ещё для кого-то'), h('select', { onchange: act(async e => { if (!e.target.value) return; await save.flush(); const c = await api('POST', `/api/clips/${clip.id}/copy`, { profile: e.target.value }); src.clips.push(c); const card = meta.profiles.find(x => x.id === c.settings.profile); await open(c); applyProfile(card); toast(`Копия для ${card.name} готова, выбери её баннер`); }) }, h('option', { value: '' }, 'Выбери заказчика'), meta.profiles.filter(x => x.id !== p.id).map(x => h('option', { value: x.id }, x.name)))));
+  }
+  function remember(what) { // чтобы не обводить одно и то же в каждом ролике
+    const w = people.find(x => x.id === src.streamer);
+    return w ? h('button', { class: 'quiet', onclick: act(async () => { Object.assign(w, await api('PATCH', `/api/streamers/${w.id}`, what)); toast(`Запомнил для «${w.name}»: новые ролики начнутся с этой рамкой`); }) }, `Запомнить для «${w.name}»`) : h('small', {}, 'Выбери стримера сверху, чтобы запомнить рамку для всех его роликов.');
   }
   const s_profile = () => clip.settings.profile;
   function applyProfile(p) {
@@ -316,7 +357,7 @@ export async function editor(root, id, meta, clipId) {
     if (p) {
       if (p.no_banner) { b.id = null; stage.setBanner(null); }
       if (p.mode) {
-        b.where = p.mode === 'early' ? 'early' : 'middle';
+        b.where = p.mode === 'early' ? 'early' : 'middle'; b.repeat = ['middle', 'early'].includes(p.mode);
         if (!(b.mode === 'pause' && ['middle', 'early'].includes(p.mode))) b.mode = p.mode; // стоп-кадр этим правилам тоже подходит
         b.dur = p.dur || 0;
       }
@@ -453,7 +494,7 @@ export async function editor(root, id, meta, clipId) {
 
   function wear(next) { // надеть готовое оформление, оставив свои тексты
     const own = S();
-    next.captions.chunks = own.captions.chunks; next.hook.text = own.hook.text;
+    next.captions.chunks = own.captions.chunks; next.hook.text = own.hook.text; next.ads = own.ads; next.split.face = own.split.face;
     clip.settings = next; stage.s = next;
     stage.setBanner(banners.find(b => b.id === next.banner.id) || null); if (!stage.banner) next.banner.id = null;
     if (next.layout === 'fon' && !next.fon.id && fons[0]) next.fon.id = fons[0].id;
@@ -475,13 +516,14 @@ export async function editor(root, id, meta, clipId) {
       p && stage.banner && left.some(c => c.ok === false && /Площадь|Ширина|кнопки|обрезан/.test(c.text)) ? h('button', { onclick: () => { fit(p); touched(); if (tab === 'banner') panel(); } }, 'Подогнать баннер') : null] : []);
   }
 
+  const bar60 = () => src.who?.min_score || meta.threshold;
   async function refresh() { // после фоновых задач
     const fresh = await api('GET', `/api/sources/${id}`);
     const cap = src.transcript !== fresh.transcript;
     for (const c of fresh.clips) { const mine = src.clips.find(k => k.id === c.id); if (mine) Object.assign(mine, { status: c.status, error: c.error, clean: c.clean, ...(mine === clip ? {} : { settings: c.settings }) }); else src.clips.push(c); }
     const judged = src.judging && !fresh.judging;
     src.judging = fresh.judging; src.judge_error = fresh.judge_error; src.chat = fresh.chat;
-    if (judged) { src.moments = fresh.moments; picked = new Set(src.moments.flatMap((m, i) => m.score >= 60 && !m.reject ? [i] : [])); if (!fresh.judge_error) toast('Claude оценил моменты: отмечены те, где 60 баллов и больше'); drawTape(); }
+    if (judged) { src.moments = fresh.moments; picked = new Set(src.moments.flatMap((m, i) => m.score >= bar60() && !m.reject ? [i] : [])); if (!fresh.judge_error) toast(`Claude оценил моменты: отмечены те, где ${bar60()} баллов и больше`); drawTape(); }
     if (!src.clips.length && cap) { src.moments = fresh.moments; picked = new Set(src.moments.map((_, i) => i)); }
     src.transcript = fresh.transcript; src.transcript_error = fresh.transcript_error;
     list(); bar(); lock();
@@ -489,12 +531,12 @@ export async function editor(root, id, meta, clipId) {
     if (cap && !clip) list();
   }
 
-  async function reload() { const f = await api('GET', `/api/sources/${id}`); src.moments = f.moments; src.chat = f.chat; picked = new Set(src.moments.map((_, i) => i)); list(); drawTape(); }
+  async function reload(quiet) { const f = await api('GET', `/api/sources/${id}`); src.who = f.who; src.streamer = f.streamer; if (quiet === true) { list(); if (clip) check(); return; } src.moments = f.moments; src.chat = f.chat; picked = new Set(src.moments.map((_, i) => i)); list(); drawTape(); }
 
   await open(src.clips.find(c => c.id === clipId) || src.clips[0] || null);
   drawTape();
   const ro = new ResizeObserver(drawTape); ro.observe(el.tape);
-  return { refresh, leave: () => { ro.disconnect(); stage.destroy(); return save.flush(); } };
+  return { refresh, leave: () => { ro.disconnect(); removeEventListener('keydown', keys); stage.destroy(); return save.flush(); } };
 }
 
 export function thumb(b) {

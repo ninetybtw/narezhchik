@@ -6,6 +6,7 @@ av>=12
 faster-whisper>=1.1
 opencv-python-headless>=4.8
 anthropic>=1.0
+streamlink>=7.0
 imageio-ffmpeg>=0.5
 yt-dlp[default]>=2025.11
 deno>=2.3

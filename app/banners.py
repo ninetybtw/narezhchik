@@ -23,7 +23,16 @@ def windows(b: dict, duration: float, banner: dict | None, pause: tuple[float, f
     if mode == "full":
         return [(0.0, duration)]
     if mode == "pause":
-        return [(pause[0], round(pause[0] + pause[1], 3))] if pause else []
+        if not pause:
+            return []
+        out = [(pause[0], round(pause[0] + pause[1], 3))]
+        if b.get("repeat"):  # заказчик просит баннер на каждую минуту: дальше он идёт поверх видео
+            t = 60 + (30 if b.get("where") != "early" else 1)
+            while t + 1 < duration:
+                if t >= out[-1][1]:
+                    out.append((float(t), round(min(duration, t + pause[1]), 3)))
+                t += 60
+        return out
     dur = min(length(b, banner), duration)
     if mode == "once":
         starts = [float(b.get("at") or 0)]
@@ -55,6 +64,8 @@ def pause(b: dict, base: float, banner: dict | None, words: list[dict] = (), joi
     full = base + d
     if b.get("where") == "early" and full > 30:
         lo, hi = 1.0, max(1.0, 0.3 * full - d)
+    elif b.get("repeat") and full >= 60:
+        lo, hi = 28.5, 31.5  # правило «на 0:30 каждой минуты»
     else:
         lo, hi = max(1.0, 0.35 * full - d / 2), 0.65 * full - d / 2
     hi = max(lo, min(hi, base - 0.5))

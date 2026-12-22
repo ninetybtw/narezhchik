@@ -53,12 +53,13 @@ def _youtube(line: str) -> list[tuple]:
         return []
 
 
-def series(msgs: list[dict], dur: float) -> np.ndarray:
+def series(msgs: list[dict], dur: float, ignore=()) -> np.ndarray:
     """Вес разных людей в окне: просьба о клипе 5, реакция 3, обычное сообщение 1."""
     best: dict[tuple[int, str], int] = {}
+    skip = BOTS | {u.lower().lstrip("@") for u in ignore}
     for m in msgs:
         u, t = m["user"].lower(), int(m["t"])
-        if u in BOTS or not 0 <= t < dur:
+        if u in skip or not 0 <= t < dur:
             continue
         w = 5 if CLIP.search(m["text"]) else 3 if REACTION.search(m["text"]) else 1
         best[(t // WIN, u)] = max(best.get((t // WIN, u), 0), w)
@@ -94,10 +95,10 @@ def lag(chat_z: np.ndarray, audio_z: np.ndarray) -> int:
     return k
 
 
-def heat(msgs: list[dict], loud: np.ndarray, hop: float, dur: float) -> tuple[np.ndarray, int]:
+def heat(msgs: list[dict], loud: np.ndarray, hop: float, dur: float, ignore=()) -> tuple[np.ndarray, int]:
     """Кривая 0..1 с шагом hop, уже сдвинутая к моменту в эфире, и задержка чата в секундах."""
     n = max(1, int(dur / hop))
-    z = robust_z(series(msgs, dur), AROUND // WIN)
+    z = robust_z(series(msgs, dur, ignore), AROUND // WIN)
     per = int(WIN / hop)
     a = np.array([loud[i * per:(i + 1) * per].max() if i * per < len(loud) else -60 for i in range(len(z))])
     k = lag(z, robust_z(a, AROUND // WIN))

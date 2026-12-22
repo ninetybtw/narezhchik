@@ -116,3 +116,18 @@ def test_brand_colours_survive(data, samples, pixel, tmp_path):
     out, _ = go(data, samples / "src.mp4", {**BAN}, samples / "green.mp4", end=2, banner={"id": "x", "x": 0, "y": .2, "w": 1, "chroma": True})
     c = pixel(out, 1, .5, .2 + .5 * (9 / 16) ** 2)
     assert c[0] > 240 and c[1] < 15 and c[2] < 15, c
+
+
+def test_zoom_bar_and_sound(data, tone, samples, pixel, tmp_path):
+    wav = tmp_path / "s.wav"
+    subprocess.run([config.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "sine=2000:d=0.6", str(wav)], check=True)
+    clip = {"start": 0, "end": 10, "settings": render.merge({**render.DEFAULTS, "loud": False}, {
+        "layout": "cam", "split": {"face": [.6, 0, .4, 1]}, "punch": {"on": True}, "bar": {"on": True, "color": "#ff0000"}, "sfx": {"volume": 1}, "volume": .1})}
+    out = data / "clips" / "o.mp4"
+    render.render(clip, SRC, tone, None, None, [], out, punches=[2.0], sfx=wav)
+    x, y = .5 + ((540 - 384) / 256 - .5) * (256 * 1920 / 360) / 1080, 510 / 1920  # у нижнего края красного квадрата: при увеличении он уезжает вверх
+    assert red(pixel(out, 1, x, y)) and not red(pixel(out, 3, x, y)) and red(pixel(out, 5, x, y))
+    bar = lambda t, px: red(pixel(out, t, px, .001))  # noqa: E731
+    assert bar(5, .3) and not bar(5, .7) and bar(9, .8)
+    assert abs(hz(out, 2.05, 2.5) - 2000) < 5 and abs(hz(out, 5, 8) - 300) < 5
+    assert abs(media.probe(out)["duration"] - 10) < .1

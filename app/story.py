@@ -13,6 +13,7 @@ FPS = 30
 CARD, TEASER_MAX, REPLAY_MAX, REPLAY_SPEED, REPLAY_ZOOM, QUESTION = 1.2, 2.0, 1.5, 0.5, 1.3, 2.0
 MIN_GAP = 60  # с какого разрыва ставить плашку «через …»
 MAX_LEN = 170
+RUBRICS = ["{name} слил *{delta}* за стрим", "{name} поднял *{delta}* за стрим", "У {name} осталось *{last}*", "{name} против кейсов, *день {day}*"]
 DEFAULTS = {"teaser": True, "cards": True, "replay": True, "chat": True, "question": "", "counter": None}
 
 
@@ -149,6 +150,34 @@ def words(src_words: list[dict], segs: list[dict]) -> list[dict]:
 # ---------- надписи ----------
 def money(v: float) -> str:
     return f"{v:,.0f}".replace(",", " ")
+
+
+def short_money(v: float) -> str:
+    """1000000 → лям, 2500000 → 2,5 ляма, 640000 → 640к"""
+    v = abs(v)
+    if v >= 950_000:
+        m = round(v / 1e6, 1)
+        if m == 1:
+            return "лям"
+        whole = m == int(m)
+        return f"{int(m)} {plural(int(m), 'лям', 'ляма', 'лямов')}" if whole else f"{str(m).replace('.', ',')} ляма"
+    return f"{round(v / 1000)}к" if v >= 1000 else str(round(v))
+
+
+def rubric(template: str, name: str, counter: dict | None, day: int) -> str:
+    """«{name} слил *{delta}* за стрим». Сумма берётся из счётчика, поэтому всегда с ним совпадает."""
+    data = {"name": name, "day": day}
+    pts = sorted((counter or {}).get("points") or [], key=lambda p: p["t"])
+    if len(pts) >= 2:
+        data |= {"delta": short_money(pts[-1]["v"] - pts[0]["v"]), "last": short_money(pts[-1]["v"])}
+    need = set(re.findall(r"{(\w+)}", template))
+    if need - {"name", "day", "delta", "last"}:
+        raise StoryError("В рубрике можно писать {name}, {delta}, {last} и {day}")
+    if need & {"delta", "last"} and "delta" not in data:
+        raise StoryError("Для этой рубрики нужен счётчик хотя бы с двумя числами")
+    if "name" in need and not name:
+        raise StoryError("Для этой рубрики нужно имя: выбери стримера у видео")
+    return re.sub(r"{(\w+)}", lambda m: str(data[m[1]]), template)
 
 
 def counter_events(counter: dict, segs: list[dict]) -> list[dict]:

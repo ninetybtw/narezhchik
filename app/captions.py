@@ -85,6 +85,11 @@ def _time(t: float) -> str:
     return f"{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}"
 
 
+def rgb(hex_: str) -> str:
+    h = str(hex_).lstrip("#")
+    return h if re.fullmatch(r"[0-9a-fA-F]{6}", h) else "FFFFFF"
+
+
 def _color(hex_: str, alpha: str = "00") -> str:
     h = hex_.lstrip("#")
     if len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h):

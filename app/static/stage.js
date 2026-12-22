@@ -15,7 +15,7 @@ const mask = w => w.replace(/^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su, (_, a
 
 export class Stage {
   constructor(canvas, video, { onChange, onTime, safe, styles, key }) {
-    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [],
+    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], punchCfg: null,
       banner: null, fon: null, drag: null, playing: false, now: 0 });
     this.ctx = canvas.getContext('2d');
     canvas.width = 540; canvas.height = 960;
@@ -119,13 +119,21 @@ export class Stage {
 
     ctx.setTransform(this.canvas.width / W, 0, 0, this.canvas.height / H, 0, 0);
     ctx.fillStyle = '#0b0b10'; ctx.fillRect(0, 0, W, H);
-    if (video.readyState >= 2) this.frame(ctx, this.source(s.ads), s);
+    if (video.readyState >= 2) {
+      const z = ['split', 'fon'].includes(s.layout) ? 1 : this.zoom();
+      ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(z, z); ctx.translate(-W / 2, -H / 2); this.frame(ctx, this.source(s.ads), s); ctx.restore();
+    }
     if (held) this.freeze(ctx, s.banner.stop);
     if (this.banner) this.drawBanner(ctx, s.banner, win);
+    if (s.bar.on) {
+      const cut = ['split', 'fon'].includes(s.layout) ? Math.round(H * (s.split.pos === 'bottom' ? 1 - s.split.ratio : s.split.ratio)) : 5;
+      ctx.fillStyle = s.bar.color; ctx.fillRect(0, cut - 5, W * t / Math.max(.1, this.length), 10);
+    }
     this.textBox = {};
     if (!held) {
       const src = this.clip.start + this.toBase(t) * this.speed;
       const over = this.overlays.filter(o => src >= o.s && src < o.e);
+      if (this.banner && s.banner.mode === 'full') over.splice(0, over.length, ...over.filter(o => o.kind !== 'chat'));
       if (s.captions.on) this.captions(ctx, s.captions, src, !over.some(o => o.kind === 'card' || o.kind === 'question'));
       if (s.hook.text.trim() && (!s.hook.dur || this.toBase(t) <= s.hook.dur)) this.hook(ctx, s.hook);
       for (const o of over) this.overlay(ctx, o);
@@ -151,6 +159,12 @@ export class Stage {
     return c;
   }
 
+  zoom() { // приближение на сильной фразе: та же кривая, что в render.punch
+    if (!this.s.punch.on || !this.punchCfg) return 1;
+    const { zoom, up, hold, down } = this.punchCfg, b = this.toBase(this.now), c = x => Math.min(1, Math.max(0, x));
+    return this.punches.reduce((z, t) => z + zoom * c((b - t) / up) * (1 - c((b - t - up - hold) / down)), 1);
+  }
+
   freeze(ctx, how) {
     if (how === 'none') return;
     if (how === 'blur') {
@@ -172,8 +186,8 @@ export class Stage {
     const [x, y, w, h] = s.split.face, face = (dy, dh) => cover(x * vw, y * vh, w * vw, h * vh, 0, dy, W, dh, 0.5);
     if (s.layout === 'cam') return face(0, H);
     if (s.layout === 'split' || s.layout === 'fon') {
-      const top = Math.round(H * s.split.ratio / 2) * 2, low = s.split.pos === 'bottom', at = low ? 0 : top;
-      face(low ? H - top : 0, top);
+      const top = Math.round(H * s.split.ratio / 2) * 2, low = s.split.pos === 'bottom', at = low ? 0 : top, fy = low ? H - top : 0, z = this.zoom();
+      ctx.save(); ctx.beginPath(); ctx.rect(0, fy, W, top); ctx.clip(); ctx.translate(W / 2, fy + top / 2); ctx.scale(z, z); ctx.translate(-W / 2, -fy - top / 2); face(fy, top); ctx.restore();
       if (s.layout === 'split') return cover(0, 0, vw, vh, 0, at, W, H - top, s.crop_x);
       const f = this.fonVideo, room = Math.floor(s.fon.room / 2) * 2, free = H - top - room, y0 = at + (low ? 0 : room);
       if (!f || f.readyState < 2) return;

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import banners, brain, captions, chat, config, db, fon, jobs, media, render, story, transcribe
+from . import banners, brain, captions, chat, config, db, fon, jobs, live, media, notify, render, rules, sounds, story, transcribe
 from .publish import PLATFORMS
 
 MISSED_AFTER = 2 * 3600
@@ -35,8 +35,44 @@ def clip_file(id: str, clean: bool = False) -> Path:
     return config.CLIPS / f"{id}{'.clean' if clean else ''}.mp4"
 
 
+def sfx_file(id: str | None) -> Path | None:
+    f = db.get("sfx", id) if id else None
+    p = config.SFX / f["file"] if f else None
+    return p if p and p.exists() else None
+
+
 def fon_file(f: dict) -> Path:
     return config.FONS / f["file"]
+
+
+def streamer_of(s: dict | None) -> dict:
+    """Карточка стримера, к которому привязана запись. У истории — та же, что у исходника."""
+    if s and s.get("parent"):
+        s = db.get("sources", s["parent"]) or s
+    return db.get("streamers", s["streamer"]) or {} if s and s.get("streamer") else {}
+
+
+def sounds_of(id: str) -> np.ndarray:
+    p = src_dir(id) / "sounds.npy"
+    return np.load(p) if p.exists() else np.zeros((0, 2), np.float32)
+
+
+def punches(clip: dict) -> list[float]:
+    """Где приблизить: до трёх самых резких мест, во времени ролика без баннера-паузы."""
+    a, b = clip["start"], clip["end"]
+    loud = loudness_of(clip["source_id"])[int(a / media.HOP): int(b / media.HOP)]
+    if len(loud) < 40:
+        return []
+    x = np.clip(np.convolve(loud, np.ones(5) / 5, "same") - np.median(loud) - 6, 0, 30) / 30
+    x = x + 0.6 * sounds.heat(sounds_of(clip["source_id"]), media.HOP, b)[int(a / media.HOP):][: len(x)]
+    speed, out = render.clamp(clip["settings"].get("speed", 1), 0.5, 2), []
+    for i in np.argsort(-x, kind="stable"):
+        t = i * media.HOP / speed
+        if x[i] < 0.25 or len(out) >= 3:
+            break
+        if 0.5 < t < (b - a) / speed - 2 and all(abs(t - o) > 4 for o in out):
+            out.append(round(float(max(0, t - 0.2)), 2))
+    return sorted(out)
 
 
 def bad_words() -> tuple[str, ...]:
@@ -181,6 +217,33 @@ def _import(job: dict, ctx: jobs.Ctx) -> None:
     jobs.add("analyze", id, db.get("sources", id)["title"], transcribe=job["params"].get("transcribe"))
 
 
+def channel_videos(url: str, count: int = 30) -> list[dict]:
+    import yt_dlp
+
+    url = url.rstrip("/")
+    if re.fullmatch(r"https?://(www\.)?twitch\.tv/\w+", url):
+        url += "/videos?filter=archives&sort=time"
+    elif re.fullmatch(r"https?://(www\.)?youtube\.com/(@[^/]+|channel/[^/]+|c/[^/]+)", url):
+        url += "/streams"
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "playlistend": count,
+                               "socket_timeout": SOCKET_TIMEOUT}) as y:
+            try:
+                info = y.extract_info(url, download=False)
+            except yt_dlp.utils.DownloadError:
+                if not url.endswith("/streams"):
+                    raise
+                info = y.extract_info(url[: -len("streams")] + "videos", download=False)  # у канала нет вкладки эфиров
+    except yt_dlp.utils.DownloadError as e:
+        raise media.MediaError("Не удалось прочитать список записей. Проверь ссылку на канал: " + re.sub(r"\x1b\[[0-9;]*m", "", str(e))[:200]) from e
+    out = []
+    for v in info.get("entries") or []:
+        link = v.get("url") or v.get("webpage_url")
+        if link and v.get("live_status") not in ("is_live", "is_upcoming"):
+            out.append({"url": link, "title": v.get("title") or link, "duration": v.get("duration"), "date": v.get("timestamp") or v.get("release_timestamp")})
+    return out
+
+
 def twitch_tool() -> str | None:
     """TwitchDownloaderCLI: из PATH или из папки data/bin, куда его положил пользователь."""
     return shutil.which("TwitchDownloaderCLI") or shutil.which("TwitchDownloaderCLI", path=str(config.DATA / "bin"))
@@ -240,6 +303,13 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
     ctx.progress(0.6, "Слушаю звук")
     if info["acodec"]:
         np.save(folder / "loudness.npy", media.loudness(path, ctx.cancelled))
+        ctx.progress(0.8, "Ищу смех и крики")
+        try:
+            np.save(folder / "sounds.npy", sounds.listen(path, ctx.cancelled))
+        except media.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 — без модели звуков моменты находятся по громкости
+            jobs.log.warning("Смех и крики не проверены: %s", e)
     if not db.update("sources", id, status="ready", duration=info["duration"], width=w, height=h, fps=info["fps"],
                      has_audio=bool(info["acodec"]), preview=prev.name, moments=find(id, info["duration"])):
         shutil.rmtree(folder, ignore_errors=True)  # источник удалили, пока шёл разбор
@@ -249,9 +319,17 @@ def analyze(job: dict, ctx: jobs.Ctx) -> None:
 
 
 def find(id: str, duration: float, count=10, min_len=20, max_len=45) -> list[dict]:
-    loud, msgs = loudness_of(id), chat_of(id)
-    extra = chat.heat(msgs, loud, media.HOP, duration)[0] if msgs else None
-    return media.find_moments(loud, duration, [w for w in words_of(id) if not w.get("x")], count, min_len, max_len, extra)
+    loud, msgs, who = loudness_of(id), chat_of(id), streamer_of(db.get("sources", id))
+    talk = chat.heat(msgs, loud, media.HOP, duration, who.get("ignore_chat") or ())[0] if msgs else np.zeros(max(1, int(duration / media.HOP)))
+    p = sounds_of(id)
+    out = media.find_moments(loud, duration, [w for w in words_of(id) if not w.get("x")], who.get("per_stream") or count, min_len, max_len,
+                             talk + 0.5 * sounds.heat(p, media.HOP, duration))
+    for m in out:
+        a, b = int(m["start"] / media.HOP), int(m["end"] / media.HOP) + 1
+        q = p[int(m["start"] / sounds.STEP): int(m["end"] / sounds.STEP) + 1]
+        m["why"] = [w for w, on in (("чат", talk[a:b].max(initial=0) > 0.35), ("смех", len(q) and q[:, 0].max() > 0.4),
+                                    ("крик", len(q) and q[:, 1].max() > 0.4)) if on]
+    return out
 
 
 def _tr_error(job, text, cancelled):
@@ -269,7 +347,7 @@ def transcribe_job(job: dict, ctx: jobs.Ctx) -> None:
     db.update("sources", id, transcript="running", transcript_error=None)
     ctx.progress(0, "Загружаю модель речи (первый раз — из интернета)")
     words = transcribe.words(src_file(s), s["duration"], db.setting("whisper_model", "small"), db.setting("language", "ru"),
-                             lambda p: ctx.progress(p, "Распознаю речь"), ctx.cancelled)
+                             lambda p: ctx.progress(p, "Распознаю речь"), ctx.cancelled, " ".join(streamer_of(s).get("words") or []))
     if not db.get("sources", id):
         return
     (src_dir(id) / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
@@ -302,11 +380,89 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
     ctx.progress(0, "Собираю ролик")
     clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
                           clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
-                          words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"))
+                          words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
+                          punches(clip) if st["punch"]["on"] else [], sfx_file(st["sfx"]["id"]))
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
         clip_file(clip["id"], True).unlink(missing_ok=True)
+
+
+# ---------- прямой эфир ----------
+@jobs.handler("live", "live", _src_error)
+def live_job(job: dict, ctx: jobs.Ctx) -> None:
+    s = db.get("sources", job["ref"])
+    if not s:
+        return
+    folder = src_dir(s["id"])
+    folder.mkdir(parents=True, exist_ok=True)
+    live.record(s, folder, ctx)
+    path = live.finish(s, folder, ctx)
+    db.update("sources", s["id"], status="queued", file=path.name)
+    notify.send(f"Запись «{s['title']}» готова, ищу моменты")
+    jobs.add("analyze", s["id"], s["title"], transcribe=job["params"].get("transcribe"))
+
+
+def start_live(url: str, title: str, streamer: str | None = None, text: bool = True) -> dict:
+    s = db.insert("sources", {"title": title, "url": url, "status": "live", "live": True, "streamer": streamer, "want_text": text})
+    src_dir(s["id"]).mkdir(parents=True)
+    jobs.add("live", s["id"], f"Эфир: {title}", transcribe=text)
+    return s
+
+
+def watch_streams() -> None:
+    """Раз в минуту смотрит, не начался ли эфир у стримеров, за которыми просили следить."""
+    busy = {s.get("streamer") for s in db.all("sources") if s["status"] == "live"}
+    for w in db.all("streamers"):
+        if not w.get("watch") or not w.get("url") or w["id"] in busy:
+            continue
+        if not live.is_live(w["url"]):
+            if w.get("hold"):
+                db.update("streamers", w["id"], hold=False)
+        elif not w.get("hold") and live.free_gb() >= live.STOP_GB:  # hold — этот эфир остановили руками
+            start_live(w["url"], f"{w['name']}, эфир {time.strftime('%d.%m %H:%M')}", w["id"])
+            notify.send(f"{w['name']} вышел в эфир, записываю")
+
+
+def remind_deadlines() -> None:
+    cards = {c["id"]: c for c in rules.cards()}
+    for p in db.all("posts"):
+        c = cards.get(p.get("profile")) or {}
+        since = p.get("live_at") or p.get("published_at")
+        if not c.get("submit_days") or not since or p.get("payout") or p.get("reminded") or p["status"] not in ("published", "draft_sent"):
+            continue
+        left = since + c["submit_days"] * 86400 - time.time()
+        if 0 < left < 86400:
+            db.update("posts", p["id"], reminded=True)
+            notify.send(f"Завтра последний день, чтобы сдать «{p.get('title')}» для {c['name']}. {c['contact']}")
+
+
+def forget_old(days: int) -> int:
+    """Стирает старые записи с диска. Готовые ролики остаются. Возвращает, сколько записей стёрто."""
+    if days < 1:
+        return 0
+    n, busy = 0, {j["ref"] for j in db.all("jobs") if j["status"] in ("queued", "running")}
+    parents = {s.get("parent") for s in db.all("sources") if s["id"] in busy}
+    for s in db.all("sources"):
+        clips = db.all("clips", source_id=s["id"])
+        if (s["status"] != "ready" or time.time() - s["created"] < days * 86400 or s["id"] in busy | parents
+                or any(c["status"] in ("queued", "rendering") for c in clips)):
+            continue
+        for p in src_dir(s["id"]).glob("*.mp4"):
+            p.unlink(missing_ok=True)
+        if src_file(s).exists():
+            src_file(s).unlink()
+        db.update("sources", s["id"], status="archived")
+        n += 1
+    return n
+
+
+def slow_tick() -> None:
+    for job in (watch_streams, remind_deadlines, lambda: forget_old(int(db.setting("keep_days", 0) or 0))):
+        try:
+            job()
+        except Exception:  # noqa: BLE001
+            jobs.log.exception("Фоновая проверка")
 
 
 # ---------- истории ----------
@@ -375,7 +531,7 @@ def lagged_chat(s: dict) -> list[dict]:
     msgs = chat_of(s["id"])
     if not msgs:
         return []
-    lag = chat.heat(msgs, loudness_of(s["id"]), media.HOP, s["duration"])[1]
+    lag = chat.heat(msgs, loudness_of(s["id"]), media.HOP, s["duration"], streamer_of(s).get("ignore_chat") or ())[1]
     return [{**m, "t": m["t"] - lag} for m in msgs if m["t"] >= lag]
 
 
@@ -390,7 +546,9 @@ def judge_job(job: dict, ctx: jobs.Ctx) -> None:
     if not s:
         return
     ctx.progress(0.01, "Claude читает моменты")
-    out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], s["title"], db.setting("judge_rules", ""),
+    who = streamer_of(s)
+    rule = "\n".join(filter(None, (db.setting("judge_rules", ""), who.get("ne_brat"))))
+    out = brain.judge(s["moments"], words_of(s["id"]), lagged_chat(s), s["duration"], who.get("name") or s["title"], rule,
                       lambda p: ctx.progress(p, "Claude читает моменты"))
     db.update("sources", s["id"], moments=out, judging=False, judge_error=None)
 
@@ -431,7 +589,9 @@ def fon_job(job: dict, ctx: jobs.Ctx) -> None:
 
 # ---------- публикация ----------
 def _publish_error(job, text, cancelled):
-    db.update("posts", job["ref"], status="cancelled" if cancelled else "error", error=text)
+    p = db.update("posts", job["ref"], status="cancelled" if cancelled else "error", error=text)
+    if p and not cancelled:
+        notify.send(f"Не опубликовал «{p.get('title')}» в {p.get('account_name')}: {text}")
 
 
 @jobs.handler("publish", "net", _publish_error)

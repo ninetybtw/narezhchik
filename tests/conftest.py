@@ -1,17 +1,19 @@
 import subprocess
 
+import numpy as np
 import pytest
 
-from app import config, db, media
+from app import config, db, media, sounds
 
 
 @pytest.fixture(autouse=True)
 def data(tmp_path, monkeypatch):
     """Каждый тест — в своей папке данных. Кавычка и двоеточие в пути проверяют экранирование."""
     d = tmp_path / "da'ta: x"
-    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("FONS", "fons"), ("MODELS", "models")):
+    for name, sub in (("DATA", ""), ("SOURCES", "sources"), ("BANNERS", "banners"), ("CLIPS", "clips"), ("FONS", "fons"), ("SFX", "sfx"), ("MODELS", "models")):
         monkeypatch.setattr(config, name, d / sub if sub else d)
     db.connect()
+    monkeypatch.setattr(sounds, "listen", lambda *_: np.zeros((0, 2), np.float32))  # модель из сети в тестах не нужна
     return d
 
 

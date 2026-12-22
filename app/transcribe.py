@@ -59,11 +59,11 @@ def _parts(path: Path, seconds: int = 600):
 
 
 def words(path: Path, duration: float, model: str = "small", language: str | None = None,
-          on_progress=None, cancelled=None) -> list[dict]:
+          on_progress=None, cancelled=None, hints: str = "") -> list[dict]:
     m = _load(model)
     out = []
     for offset, audio in _parts(path):
-        segments, _ = m.transcribe(audio, language=language or None, word_timestamps=True, vad_filter=True,
+        segments, _ = m.transcribe(audio, language=language or None, word_timestamps=True, vad_filter=True, hotwords=hints or None,
                                    beam_size=1 if model in ("tiny", "base") else 5)
         for seg in segments:
             if cancelled and cancelled():

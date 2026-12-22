@@ -133,7 +133,9 @@ def _smooth(x: np.ndarray, sec: float) -> np.ndarray:
 
 def find_moments(db: np.ndarray, duration: float, words: list[dict] | None = None,
                  count: int = 10, min_len: float = 20, max_len: float = 45, chat: np.ndarray | None = None) -> list[dict]:
-    """Ищет куски, где звук резко живее обычного, и подгоняет границы под паузы и фразы."""
+    """chat — дополнительная кривая 0..1: реакции чата, смех, крик.
+
+    Ищет куски, где звук резко живее обычного, и подгоняет границы под паузы и фразы."""
     if duration <= 0:
         return []
     min_len = min(min_len, duration)
