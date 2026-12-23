@@ -113,11 +113,16 @@ def make_preview(src: Path, info: dict, out: Path, on_progress=None, cancelled=N
     return out
 
 
+# Звук в файле может начинаться позже картинки, прерываться или накладываться сам на себя на стыках. Если читать его
+# подряд, время уползает: на склейке стрима субтитры отставали от голоса на шесть секунд. Так отсчёты стоят по меткам файла.
+IN_TIME = ["-af", "aresample=async=1:first_pts=0"]
+
+
 def loudness(path: Path, cancelled=None) -> np.ndarray:
     """Громкость (дБ) каждые HOP секунд. Читает потоком — память не растёт на длинных стримах."""
     rate = 8000
     n = int(rate * HOP)
-    cmd = [config.ffmpeg(), "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", str(rate),
+    cmd = [config.ffmpeg(), "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0", *IN_TIME, "-ac", "1", "-ar", str(rate),
            "-f", "s16le", "pipe:1"]
     out = []
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

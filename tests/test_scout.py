@@ -40,7 +40,9 @@ def site(monkeypatch, stream):
             return folder / "source.m4a", "Стрим"
         out = folder / "source.mp4"
         cut = max(0, start - 2.6) if start else 0
-        subprocess.run([config.ffmpeg(), "-v", "error", "-y", "-ss", str(cut), "-to", str(end), "-i", str(stream / "v.mp4"), "-c", "copy", str(out)], check=True)
+        # у кусков HLS звука больше, чем картинки: на стыке он заходит на следующий кусок
+        subprocess.run([config.ffmpeg(), "-v", "error", "-y", "-ss", str(cut), "-t", str(end - cut), "-i", str(stream / "v.mp4"), "-ss", str(cut), "-t", str(end - cut + 1.5), "-i", str(stream / "v.mp4"),
+                        "-map", "0:v", "-map", "1:a", "-c", "copy", str(out)], check=True)
         return out, "Стрим"
     monkeypatch.setattr(tasks, "download", download)
     monkeypatch.setattr(scout, "worth", lambda url: True)
@@ -48,7 +50,8 @@ def site(monkeypatch, stream):
     monkeypatch.setattr(scout, "AFTER", 6)
     models = []
 
-    def words(path, dur, model, lang, prog=None, cancel=None, hints="", on_lang=None):
+    def words(path, dur, model, lang, prog=None, cancel=None, hints="", on_lang=None, fast=False):
+        assert fast == (model == "base")
         models.append((model, round(dur)))
         return [{"s": i + .1, "e": i + .8, "w": f"с{i}"} for i in range(int(dur))]
     monkeypatch.setattr(transcribe, "words", words)
@@ -67,7 +70,7 @@ def test_only_strong_places_are_downloaded(api, site):  # noqa: F811
     s = db.get("sources", s["id"])
     assert s["status"] == "ready", s.get("error")
     assert site.calls[0] == "ear" and 1 <= len(site.calls) - 1 <= 4 and s["duration"] < 130 < s["full"] and s["title"] == "Стрим"
-    assert site.models == [("base", 180), ("small", round(s["duration"]))]  # начерно весь стрим, начисто — только куски
+    assert site.models == [("base", 180), ("large-v3-turbo", round(s["duration"]))]  # начерно весь стрим, начисто — только куски
     f = tasks.src_file(s)
     for m in s["moments"]:  # время в склейке и в записи сходится с картинкой
         for t in (m["start"] + .5, m["end"] - .7):
@@ -75,7 +78,7 @@ def test_only_strong_places_are_downloaded(api, site):  # noqa: F811
     peaks = [scout.origin(s, m["peak"]) for m in s["moments"]]
     assert any(49 < p < 54 for p in peaks) and any(129 < p < 134 for p in peaks)
     assert s["transcript"] == "ready" and s["moments"][0]["text"].startswith("с")
-    assert {p.name for p in tasks.src_dir(s["id"]).iterdir()} <= {"source.mp4", "words.json", "loudness.npy", "sounds.npy", "poster.jpg", "preview.mp4"}
+    assert {p.name for p in tasks.src_dir(s["id"]).iterdir()} <= {"source.mp4", "words.json", "rough.json", "loudness.npy", "sounds.npy", "poster.jpg", "preview.mp4"}
     c = ok(api.post(f"/api/sources/{s['id']}/clips", json={"moments": s["moments"][:1]}))[0]
     ok(api.post("/api/render", json={"ids": [c["id"]]}))
     drain()
@@ -101,7 +104,7 @@ def test_continues_after_failure(api, site, monkeypatch):  # noqa: F811
     ok(api.post(f"/api/sources/{s['id']}/retry"))
     drain()
     assert db.get("sources", s["id"])["status"] == "ready"
-    assert site.calls.count("ear") == 1 and [m for m, _ in site.models] == ["base", "small"] and len(site.calls) == len(set(site.calls))  # ничего не сделано дважды
+    assert site.calls.count("ear") == 1 and [m for m, _ in site.models] == ["base", "large-v3-turbo"] and len(site.calls) == len(set(site.calls))  # ничего не сделано дважды
 
 
 def test_plan():
@@ -116,6 +119,17 @@ def test_shift_and_origin():
     got = scout.shift([{"s": 110, "e": 112}, {"s": 149, "e": 155}, {"s": 500, "e": 501}, {"s": 905, "e": 906}], sp, "s", "e")
     assert got == [{"s": 10, "e": 12}, {"s": 49, "e": 50}, {"s": 55, "e": 56}]
     assert scout.origin({"map": sp}, 55) == 905 and scout.origin({"cut_from": 30}, 5) == 35 and scout.origin({}, 5) == 5
+
+
+def test_late_or_broken_sound_keeps_its_time(tmp_path):
+    """Звук начинается на две секунды позже картинки и прерывается на три: щелчки должны остаться на своих местах."""
+    p = tmp_path / "x.mkv"
+    subprocess.run([config.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=20", "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t,20),0.3)+between(t,10,10.3),0.8*sin(2000*t),0)':d=18:s=16000",
+                    "-filter_complex", "[1:a]aselect='not(between(t,4,7))',asetpts=PTS+2/TB[a]", "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-c:a", "pcm_s16le", str(p)], check=True)
+    loud = media.loudness(p)
+    assert [round(float(t), 1) for t in np.flatnonzero(loud > -20)[[0, -1]] * .1] == [2.0, 12.2]
+    n = sum(len(x) for _, x in transcribe._parts(p)) / transcribe.RATE
+    assert abs(n - 20) < .2 and abs(len(scout.pcm(p)) / scout.RATE - 20) < .2
 
 
 def test_silence_is_not_matched(stream, tmp_path):

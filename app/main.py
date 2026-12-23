@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import banners, brain, brand, captions, chat, config, covers, db, desk, faces, film, fon, jobs, learn, library, live, llm, media, notify, overlays, pilot, profanity, render, rules, story, tasks, transcribe
+from . import banners, brain, brand, captions, chat, config, covers, db, desk, faces, film, fon, jobs, learn, library, live, llm, media, notify, overlays, pilot, profanity, render, rules, story, tasks, tight, transcribe
 from .publish import PLATFORMS, PublishError, instagram
 
 LOCAL = {"127.0.0.1", "localhost", "::1"}
@@ -410,7 +410,8 @@ def clips():
         p = cards.get(c["settings"].get("profile")) or {}
         b = bans.get(c["settings"].get("banner", {}).get("id"))
         src = srcs.get(c["source_id"]) or {}
-        dur = render.timeline(c, b, tasks.words_of(c["source_id"]) if b and c["settings"]["banner"].get("mode") == "pause" else [], src)[0]
+        segs = tasks.kept(c) if c["settings"].get("tight") else None
+        dur = render.timeline(tight.clip_of(c, segs) if segs else c, b, tasks.words_of(c["source_id"]) if b and c["settings"]["banner"].get("mode") == "pause" else [], src)[0]
         out.append({**{k: c.get(k) for k in ("id", "source_id", "title", "description", "start", "end", "status", "error",
                                              "rendered_at", "size", "clean", "cover", "lang", "auto", "auto_note")},
                     "source_title": src.get("title"), "duration": dur, "profile": p.get("name"), "platforms": p.get("platforms"),
@@ -539,6 +540,28 @@ def cover_media(name: str, download: bool = False):
     if not p:
         raise HTTPException(404)
     return FileResponse(p, filename="обложка.jpg" if download else None)
+
+
+@app.post("/api/clips/{id}/refine")
+def refine_clip(id: str):
+    """Субтитры этого ролика заново, лучшей моделью."""
+    c = need("clips", id)
+    if c["status"] in ("queued", "rendering"):
+        raise HTTPException(409, "Ролик сейчас собирается. Дождись конца")
+    if need("sources", c["source_id"]).get("story"):
+        raise HTTPException(400, "Историю распознать заново нельзя: слова в ней взяты из исходника")
+    tasks.refine(c["source_id"], c["start"], c["end"])
+    st = render.merge(render.DEFAULTS, c["settings"])
+    st["captions"]["chunks"] = None
+    return flagged(tasks.clip_chunks(db.update("clips", id, settings=st, status="draft" if c["status"] == "done" else c["status"])))
+
+
+@app.post("/api/clips/{id}/tidy")
+def tidy_clip(id: str):
+    c = need("clips", id)
+    if c["status"] in ("queued", "rendering"):
+        raise HTTPException(409, "Ролик сейчас собирается. Дождись конца")
+    return flagged(tasks.tidy_clip(id))
 
 
 @app.post("/api/clips/{id}/translate")

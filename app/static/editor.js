@@ -62,7 +62,7 @@ export async function editor(root, id, meta, clipId) {
     const c = clip;
     if (!c) return;
     const r = await api('POST', '/api/check', { id: c.id, settings: c.settings, start: c.start, end: c.end, source_id: id }).catch(() => null);
-    if (r && c === clip) { checks = r; stage.punches = r.punches; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
+    if (r && c === clip) { checks = r; stage.punches = r.punches; stage.cuts = r.cuts; stage.setTiming(r.windows, r.pause); trimLen.textContent = `Ролик ${time(stage.length, true)}`; showChecks(); }
   }, 120);
   function touched() { stage.sounds = sfx; save(); check(); }
 
@@ -342,6 +342,7 @@ export async function editor(root, id, meta, clipId) {
           h('p', { class: 'mute' }, 'Обведи баннеры, которые висят на записи: в ролике они будут размыты.'), rects(s.ads, false),
           s.ads.length ? remember({ ads: s.ads }) : null, s.ads.length ? h('button', { class: 'quiet', onclick: () => { s.ads.length = 0; touched(); panel(); } }, 'Убрать все рамки') : null),
         qualityNote(s), h('details', { open: s.look.clean || s.look.sharp > 0 }, h('summary', {}, 'Чёткость и шум'), range('Резкость', s.look, 'sharp', 0, 1, .05, v => v ? pct(v) : 'не трогать'), toggle('Убрать шум и квадраты сжатия', s.look, 'clean'), h('p', { class: 'mute' }, 'Видно только в собранном ролике. Резкости хватает 30–50%, больше уже режет глаз.')),
+        src.transcript === 'ready' && [toggle('Вырезать паузы в речи', s, 'tight', () => setTimeout(panel, 400)), s.tight && h('p', { class: 'mute' }, checks.cuts ? `Убрал ${(clip.end - clip.start - checks.cuts.at(-1).t1).toFixed(1).replace('.', ',')} сек молчания. Паузы, где стреляют или кричат, оставил.` : 'Лишних пауз здесь нет.')],
         toggle('Приближать на сильных фразах', s.punch, 'on', panel), s.punch.on && h('p', { class: 'mute' }, checks.punches?.length ? `Приближу ${plural(checks.punches.length, 'раз', 'раза', 'раз')}: ${checks.punches.map(t => time(t)).join(', ')}` : 'Резких мест в этом куске пока не видно.'),
         s.punch.on && h('div', { class: 'field' }, h('span', {}, 'Звук на приближении'), h('div', { class: 'row' }, h('button', { onclick: act(async () => { const x = await pickSound('sfx', 'Звук на приближении'); if (!x) return; sound(x); s.sfx.id = x.id; touched(); panel(); }) }, sfx.find(x => x.id === s.sfx.id)?.name || 'Выбрать звук'), s.sfx.id && h('button', { class: 'quiet', onclick: () => { s.sfx.id = null; touched(); panel(); } }, 'Без звука'))),
         toggle('Полоса прогресса', s.bar, 'on', panel), s.bar.on && color('Цвет полосы', s.bar, 'color'),
@@ -473,6 +474,8 @@ export async function editor(root, id, meta, clipId) {
     return [toggle('Показывать субтитры', o, 'on', panel), translation(), toggle('Закрывать мат звёздочками', mat, 'mask'),
       h('div', { class: 'field' }, h('span', {}, 'Запикивать мат в звуке'), choice({ youtube: 'Отдельная версия для YouTube', always: 'Всегда', off: 'Нет' }, mat, 'clean')), o.on && [...textStyle(o), toggle('Заглавными буквами', o, 'upper'),
       h('div', { class: 'field' }, h('span', {}, 'Текст: поправь ошибки, пустую строку не покажем')),
+      !src.story && h('button', { onclick: act(async () => { await save.flush(); toast('Слушаю этот кусок лучшей моделью. В первый раз она скачается, это 1,6 ГБ'); const c = clip, got = await api('POST', `/api/clips/${c.id}/refine`); c.settings.captions.chunks = null; c.status = 'draft'; if (c === clip) { stage.chunks = got; bar(); check(); panel(); } toast('Субтитры распознаны заново'); }) }, 'Распознать точнее'),
+      stage.chunks.length > 0 && h('button', { onclick: act(async () => { await save.flush(); toast('Сверяю текст, это до минуты'); const c = clip, got = await api('POST', `/api/clips/${c.id}/tidy`); c.settings.captions.chunks = got; c.status = 'draft'; if (c === clip) { stage.chunks = got; bar(); panel(); } toast('Готово. Пробеги глазами: нейросеть могла не расслышать'); }) }, 'Исправить ошибки нейросетью'),
       stage.chunks.length ? h('div', { class: 'lines' }, stage.chunks.map(c => { const i = h('input', { value: c.text, onfocus: () => { stage.stop(); stage.seekSource(c.s + .05); }, onchange: send }); inputs.push(i); return h('label', {}, h('small', {}, time(Math.max(0, (c.s - clip.start) / stage.speed), true)), i); }))
         : h('p', { class: 'mute' }, 'В этом куске речи не нашлось.'),
       clip.settings.captions.chunks && h('button', { class: 'quiet', onclick: act(async () => { stage.chunks = await api('PUT', `/api/clips/${clip.id}/captions`, { texts: null }); clip.settings.captions.chunks = null; panel(); }) }, 'Вернуть как распознано')]];

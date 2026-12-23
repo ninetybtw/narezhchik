@@ -56,7 +56,7 @@ def plan(moments: list[dict], duration: float, count: int) -> list[tuple[float, 
 
 
 def pcm(path: Path, start: float = 0, sec: float | None = None) -> np.ndarray:
-    raw = subprocess.run([config.ffmpeg(), "-v", "error", "-nostdin", "-ss", f"{max(0, start):.3f}", *(["-t", f"{sec:.3f}"] if sec else []), "-i", str(path), "-map", "0:a:0", "-ac", "1",
+    raw = subprocess.run([config.ffmpeg(), "-v", "error", "-nostdin", "-ss", f"{max(0, start):.3f}", *(["-t", f"{sec:.3f}"] if sec else []), "-i", str(path), "-map", "0:a:0", *media.IN_TIME, "-ac", "1",
                           "-ar", str(RATE), "-f", "s16le", "-"], capture_output=True).stdout
     return np.frombuffer(raw, np.int16).astype(np.float32) / 32768
 
@@ -125,7 +125,7 @@ def listen(job: dict, ctx: jobs.Ctx) -> None:
         ctx.progress(0.1, "Быстро распознаю речь")
         mine = db.setting("whisper_model", "small")
         words = transcribe.words(path, dur, FAST if mine != "tiny" else mine, tasks.lang_choice(s), lambda p: ctx.progress(0.1 + 0.8 * p, "Быстро распознаю речь"), ctx.cancelled,
-                                 " ".join(tasks.streamer_of(s).get("words") or []), lambda x: db.update("sources", id, heard=x))
+                                 " ".join(tasks.streamer_of(s).get("words") or []), lambda x: db.update("sources", id, heard=x), fast=True)
         (folder / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
     s = db.get("sources", id)
     film = s.get("kind") == "film"
@@ -193,6 +193,7 @@ def fetch(job: dict, ctx: jobs.Ctx) -> None:
     hot = [{"start_time": p["start_time"], "end_time": p["end_time"], "value": p["value"]} for p in tasks.replay_of(id)]
     if hot:
         (folder / "replay.json").write_text(json.dumps([{**p, "end_time": p["start_time"] + w} for p, w in ((x, x["end_time"] - x["start_time"]) for x in keep(hot, "start_time"))]), "utf-8")
+    (folder / "rough.json").write_text(json.dumps(keep(tasks.words_of(id), "s", "e"), ensure_ascii=False), "utf-8")  # пригодится, когда будем править субтитры
     for n in ("words.json", "loudness.npy", "sounds.npy"):  # считаем заново уже по склейке
         (folder / n).unlink(missing_ok=True)
     for f in files:
@@ -203,12 +204,12 @@ def fetch(job: dict, ctx: jobs.Ctx) -> None:
 
 
 def glue(files: list[Path], out: Path, ctx) -> None:
-    """Куски одного качества склеиваются без пересжатия. Если они разные, пересжимаем."""
+    """Картинка одного качества склеивается без пересжатия, звук выравниваем по меткам времени."""
     part, note = out.with_name("glue.mp4"), out.with_name("glue.txt")
     note.write_text("".join("file '%s'\n" % str(f).replace("\\", "/").replace("'", "'\\''") for f in files), "utf-8")
     kinds = {tuple(media.probe(f)[k] for k in ("width", "height", "vcodec", "acodec", "pix_fmt")) for f in files}
-    how = ["-c", "copy"] if len(kinds) == 1 else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:-1:-1,setsar=1",
-                                                 "-c:a", "aac", "-b:a", "192k"]
+    how = ["-c:v", "copy", *media.IN_TIME, "-c:a", "aac", "-b:a", "192k"] if len(kinds) == 1 else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:-1:-1,setsar=1",
+                                                 *media.IN_TIME, "-c:a", "aac", "-b:a", "192k"]
     try:
         media.run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(note), "-map", "0:v:0", "-map", "0:a:0", *how, "-movflags", "+faststart", str(part)],
                          sum(media.probe(f)["duration"] for f in files), None, ctx.cancelled)

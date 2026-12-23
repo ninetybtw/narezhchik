@@ -76,7 +76,7 @@ def plan(parts: list[dict], peak: dict | None, opt: dict) -> list[dict]:
     return out
 
 
-def cut(src, segs, size, has_audio, out, cam=None, ads=(), on_progress=None, cancelled=None) -> None:
+def cut(src, segs, size, has_audio, out, cam=None, ads=(), on_progress=None, cancelled=None, fps=FPS) -> None:
     """Склейка кусков в один файл. cam и ads — рамки в долях кадра: на повторе вебка увеличена,
     и закрыть чужую рекламу позже уже не попасть, поэтому закрываем здесь."""
     W, H = (int(v) // 2 * 2 for v in size)
@@ -84,18 +84,18 @@ def cut(src, segs, size, has_audio, out, cam=None, ads=(), on_progress=None, can
     x, y, w, h = cam or (0, 0, 1, 1)
     cw, ch = ev(w * W), ev(h * H)
     cx, cy = min(int(x * W) // 2 * 2, W - cw), min(int(y * H) // 2 * 2, H - ch)
-    inp, f, lab = [], [], ""
+    inp, f, lab, fix = [], [], "", media.color_fix(src)
     for i, g in enumerate(segs):
         dur = g["t1"] - g["t0"]
         card = g["kind"] == "card"
         inp += ["-ss", f"{g['frame'] if card else g['start']:.3f}", "-t", "0.5" if card else f"{g['end'] - g['start']:.3f}", "-i", str(src)]
-        v = f"[{i}:v:0]scale=trunc(iw*sar/2)*2:ih,scale={W}:{H},setsar=1"
+        v = f"[{i}:v:0]{fix}scale=trunc(iw*sar/2)*2:ih,scale={W}:{H},setsar=1"
         for j, (ax, ay, aw, ah) in enumerate(ads):
             f.append(f"{v}[r{i}_{j}]")
             f.append(blur_box(f"r{i}_{j}", f"c{i}_{j}", ax, ay, aw, ah, f"{i}_{j}"))
             v = f"[c{i}_{j}]null"
         if card:
-            f.append(f"{v},fps={FPS},trim=end_frame=1,tpad=stop_mode=clone:stop_duration={dur + 0.1:.3f},trim=0:{dur:.4f},"
+            f.append(f"{v},fps={fps},trim=end_frame=1,tpad=stop_mode=clone:stop_duration={dur + 0.1:.3f},trim=0:{dur:.4f},"
                      f"gblur=sigma=22,eq=brightness=-0.3,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
             f.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.4f}[a{i}]")
         else:
@@ -106,10 +106,10 @@ def cut(src, segs, size, has_audio, out, cam=None, ads=(), on_progress=None, can
                 f.append(f"[q{i}]crop={zw}:{zh}:{cx + (cw - zw) // 2}:{cy + (ch - zh) // 2},scale={cw}:{ch}[z{i}]")
                 f.append(f"[m{i}][z{i}]overlay={cx}:{cy}[y{i}]")
                 v, aud = f"[y{i}]null", f"atempo={REPLAY_SPEED}"
-            f.append(f"{v},fps={FPS},tpad=stop_mode=clone:stop_duration=0.5,trim=0:{dur:.4f},setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
+            f.append(f"{v},fps={fps},tpad=stop_mode=clone:stop_duration=0.5,trim=0:{dur:.4f},setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
             if has_audio:
                 fade = min(0.03, dur / 4)  # короткие спады, чтобы на склейках не щёлкало
-                f.append(f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,{aud},apad,atrim=0:{dur:.4f},asetpts=PTS-STARTPTS,"
+                f.append(f"[{i}:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,{aud},apad,atrim=0:{dur:.4f},asetpts=PTS-STARTPTS,"
                          f"afade=t=in:d={fade:.3f},afade=t=out:st={dur - fade:.3f}:d={fade:.3f}[a{i}]")
             else:
                 f.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.4f}[a{i}]")

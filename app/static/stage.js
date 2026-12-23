@@ -31,7 +31,7 @@ const mask = w => w.replace(/^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su, (_, a
 
 export class Stage {
   constructor(canvas, video, { onChange, onTime, safe, styles, key }) {
-    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], sounds: [], heard: -1, clips: {}, grades: {}, logo: null, punchCfg: null, beatCfg: null, song: null, audio: null,
+    Object.assign(this, { canvas, video, onChange, onTime, safe, styles, key, guides: true, chunks: [], windows: [], pause: null, overlays: [], punches: [], sounds: [], cuts: null, heard: -1, clips: {}, grades: {}, logo: null, punchCfg: null, beatCfg: null, song: null, audio: null,
       banner: null, fon: null, drag: null, playing: false, now: 0 });
     this.ctx = canvas.getContext('2d');
     canvas.width = 540; canvas.height = 960;
@@ -56,7 +56,7 @@ export class Stage {
 
   destroy() { cancelAnimationFrame(this.raf); this.playing = false; this.video.pause(); this.media?.pause?.(); this.fonVideo?.pause(); this.audio?.pause(); for (const a of Object.values(this.clips)) a.pause(); }
 
-  setClip(clip) { this.clip = clip; this.s = clip.settings; this.stop(); this.seek(0); }
+  setClip(clip) { this.clip = clip; this.s = clip.settings; this.cuts = null; this.stop(); this.seek(0); }
 
   setBanner(b) {
     if (this.banner?.id === b?.id) return;
@@ -89,7 +89,10 @@ export class Stage {
 
   // ---------- время ролика: из-за баннера-паузы оно не совпадает со временем видео ----------
   get speed() { return this.s?.speed || 1; }
-  get base() { return this.clip ? (this.clip.end - this.clip.start) / this.speed : 0; }
+  get base() { return this.clip ? (this.cuts ? this.cuts.at(-1).t1 : this.clip.end - this.clip.start) / this.speed : 0; }
+  // Время ролика ↔ секунда записи. Если вырезаны паузы, ролик собран из кусков cuts.
+  toSrc(b) { const x = b * this.speed; if (!this.cuts) return this.clip.start + x; const g = this.cuts.find(g => x < g.t1) || this.cuts.at(-1); return Math.min(g.end, g.start + x - g.t0); }
+  fromSrc(s) { if (!this.cuts) return (s - this.clip.start) / this.speed; const g = this.cuts.find(g => s <= g.end); return (g ? g.t0 + Math.max(0, s - g.start) : this.cuts.at(-1).t1) / this.speed; }
   get length() { return this.base + (this.pause ? this.pause[1] : 0); }
   get t() { return this.now; }
   get held() { return !!this.pause && this.now >= this.pause[0] && this.now < this.pause[0] + this.pause[1]; }
@@ -101,10 +104,10 @@ export class Stage {
   }
   seek(t) {
     this.now = Math.min(Math.max(0, t), Math.max(0, this.length - 0.05));
-    this.video.currentTime = this.clip.start + this.toBase(this.now) * this.speed;
+    this.video.currentTime = this.toSrc(this.toBase(this.now));
     if (this.held) this.video.pause(); else if (this.playing) this.video.play().catch(() => {});
   }
-  seekSource(src) { const b = (src - this.clip.start) / this.speed; this.seek(this.pause && b > this.pause[0] ? b + this.pause[1] : b); }
+  seekSource(src) { const b = this.fromSrc(src); this.seek(this.pause && b > this.pause[0] ? b + this.pause[1] : b); }
   stop() { this.playing = false; this.video.pause(); }
   toggle() {
     if (!this.clip) return;
@@ -142,8 +145,13 @@ export class Stage {
       video.play().catch(() => {});
       return;
     }
-    if (video.currentTime >= clip.end - 0.02 || video.ended) return this.seek(0);
-    const b = Math.max(0, (video.currentTime - clip.start) / this.speed), after = pause && this.now >= pause[0] + pause[1];
+    if (this.cuts) { // дошли до вырезанной паузы — прыгаем через неё
+      const s = video.currentTime, k = this.cuts.findIndex(g => s < g.end - 0.02);
+      if (k < 0) return this.seek(0);
+      if (s < this.cuts[k].start - 0.05) { video.currentTime = this.cuts[k].start; return; }
+    } else if (video.currentTime >= clip.end - 0.02) return this.seek(0);
+    if (video.ended) return this.seek(0);
+    const b = Math.max(0, this.fromSrc(video.currentTime)), after = pause && this.now >= pause[0] + pause[1];
     if (pause && !after && b >= pause[0]) { video.pause(); this.now = pause[0]; return; }
     this.now = after ? Math.max(pause[0] + pause[1], b + pause[1]) : b;
   }
@@ -190,7 +198,7 @@ export class Stage {
       ctx.globalAlpha = 1; this.tagBox = [s.tag.x * W - w / 2 - 12, a, w + 24, b - a];
     }
     if (!held) {
-      const src = this.clip.start + this.toBase(t) * this.speed;
+      const src = this.toSrc(this.toBase(t));
       const over = this.overlays.filter(o => src >= o.s && src < o.e);
       if (this.banner && s.banner.mode === 'full') over.splice(0, over.length, ...over.filter(o => o.kind !== 'chat'));
       if (s.captions.on) this.captions(ctx, s.captions, src, !over.some(o => o.kind === 'card' || o.kind === 'question'));
@@ -269,7 +277,7 @@ export class Stage {
       const k = Math.max(W / vw, H / vh) * s.zoom, w = vw * k, h = vh * k;
       let x = (w - W) * s.crop_x;
       if (s.follow.length) { // кадр держит героя: свой центр у каждого плана
-        const now = this.clip.start + this.toBase(this.now) * this.speed, p = s.follow.findLast(f => f.t <= now + 0.02) || s.follow[0];
+        const now = this.toSrc(this.toBase(this.now)), p = s.follow.findLast(f => f.t <= now + 0.02) || s.follow[0];
         x = Math.min(w - W, Math.max(0, w * p.x - W / 2));
       }
       return ctx.drawImage(v, -x, (H - h) / 2, w, h);

@@ -35,6 +35,7 @@ DEFAULTS = {
     "hook": {"text": "", "style": "box", "font": "rubik", "size": 84, "color": "#111111", "box_color": "#ffffff",
              "accent": "#e0312d", "y": 0.14, "dur": 0, "anim": "none"},
     "cover": {"embed": False},
+    "tight": False,  # вырезать паузы в речи
     "cues": [],  # звуки в нужных местах: [{id, at, volume}], at — секунды ролика без баннера-паузы
     "profile": None,
 }

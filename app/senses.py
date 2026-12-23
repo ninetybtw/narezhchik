@@ -69,7 +69,7 @@ def _cell(cv2, img, label: str):
 
 def pcm(video: Path, start: float, end: float) -> np.ndarray:
     raw = subprocess.run([config.ffmpeg(), "-v", "error", "-nostdin", "-ss", f"{max(0, start):.2f}", "-t", f"{end - start:.2f}", "-i", str(video),
-                          "-map", "0:a:0", "-ac", "1", "-ar", str(sounds.RATE), "-f", "s16le", "-"], capture_output=True).stdout
+                          "-map", "0:a:0", *media.IN_TIME, "-ac", "1", "-ar", str(sounds.RATE), "-f", "s16le", "-"], capture_output=True).stdout
     return np.frombuffer(raw[: len(raw) // 2 * 2], np.int16).astype(np.float32) / 32768
 
 

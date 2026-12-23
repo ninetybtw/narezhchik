@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import banners, config, covers, db, live, llm, media, profanity, render, rules, tasks
+from . import banners, config, covers, db, live, llm, media, profanity, render, rules, tasks, tight
 
 REASONS = {"skuchno": "Скучно", "neponyatno": "Непонятно без контекста", "otrezok": "Не тот отрезок", "povtor": "Повтор", "nelzya": "Нельзя публиковать"}
 STREAMER = {"name": "", "url": "", "description": "", "ne_brat": "", "face": None, "ads": [], "words": [], "ignore_chat": [], "template": None,
@@ -204,8 +204,11 @@ def check(body: dict) -> dict:
     b = db.get("banners", st["banner"]["id"]) if st["banner"]["id"] else None
     clip = {"start": float(body["start"]), "end": float(body["end"]), "settings": st}
     src = db.get("sources", str(body.get("source_id") or ""))
+    real = {**clip, "source_id": src["id"] if src else ""}
+    segs = tasks.kept(real) if src else None
     words = tasks.words_of(src["id"]) if src and st["banner"]["mode"] == "pause" else []
-    total, pause = render.timeline(clip, b, words, src)
+    tmp, tsrc = (tight.clip_of(real, segs), tight.source_of(src, segs)) if segs else (clip, src)
+    total, pause = render.timeline(tmp, b, tight.spans(words, segs) if segs else words, tsrc)
     mine = [p for p in db.all("posts") if st["profile"] and p.get("profile") == st["profile"] and p["status"] in ("published", "draft_sent")]
     day = time.strftime("%Y-%m-%d")
     today = [p for p in mine if time.strftime("%Y-%m-%d", time.localtime(p.get("published_at") or p["created"])) == day]
@@ -219,6 +222,8 @@ def check(body: dict) -> dict:
         out.append({"ok": False, "text": f"Программа стримера {tasks.streamer_of(src)['name']} не платит за ролики с чужой рекламой"})
     if src and st["profile"] and sent_before(src["id"], clip, st["profile"], str(body.get("id") or "")):
         out.append({"ok": False, "text": "Этот момент уже отдавали этому заказчику"})
-    return {"punches": tasks.punches({**clip, "source_id": src["id"]}, pause) if src and st["punch"]["on"] else [],
-            "peak": tasks.loud_peak({**clip, "source_id": src["id"]}) if src else 0, "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
+    speed = render.clamp(st["speed"], 0.5, 2)
+    peak = tasks.loud_peak(real) if src else 0
+    return {"punches": tasks.zooms_of(real, segs, pause) if src and st["punch"]["on"] else [], "cuts": segs,
+            "peak": round(tight.near(clip["start"] + peak * speed, segs) / speed, 2) if segs else peak, "checks": out, "windows": banners.windows(st["banner"], total, b, pause), "pause": pause, "duration": total,
             "solid": tasks.solid_of(b, st)[0]}

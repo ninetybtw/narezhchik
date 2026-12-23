@@ -25,6 +25,7 @@ SCHEMAS = {
         parts=arr(obj(id=S, start=N, end=N)), peak=obj(start=N, end=N), title=S,
         counter={"anyOf": [obj(label=S, unit=S, points=arr(obj(t=N, v=N, proof=S))), {"type": "null"}]}, question=S), {"type": "null"}]}, reason=S),
     "sut": obj(variants=arr(obj(text=S, proof=S)), cover=S, caption=S, hashtags=arr(S)),
+    "pravka": obj(lines=arr(obj(id=I, text=S))),
     "perevod": obj(lines=arr(obj(id=I, text=S)), hook=S, outro=S, title=S, description=S),
     "kartochka": obj(card=obj(
         name=S, kind={"type": "string", "enum": ["banner", "streamer"]}, platforms=arr({"type": "string", "enum": ["tt", "ig", "yt"]}),
@@ -211,6 +212,32 @@ def titles(words: list[dict], before: str, chat: list[dict], title: str, sheet: 
     r, who = ask("sut", images=[("Кадры ролика", sheet)] if sheet else [], data={"streamer": title, "kind": kind, "lang": lang, **({"taste": taste} if taste else {}), "words": " ".join(w["w"] for w in words), "before": before, "chat": [c["text"] for c in chat][:80]})
     return {"by": llm.PROVIDERS[who]["name"], "variants": [{"text": v["text"][:80], "ok": heard(v["proof"], words), "proof": v["proof"][:200]} for v in r["variants"][:3]],
             "cover": r["cover"][:40], "caption": r["caption"][:600], "hashtags": ["#" + re.sub(r"[^\w]", "", h) for h in r["hashtags"][:5] if re.sub(r"[^\w]", "", h)]}
+
+
+def alike(a: str, b: str) -> float:
+    """Насколько похожи на слух: сравниваем буквы без пробелов."""
+    from difflib import SequenceMatcher
+
+    a, b = norm(a).replace(" ", ""), norm(b).replace(" ", "")
+    return SequenceMatcher(None, a, b, False).ratio() if a and b else 0.0
+
+
+def tidy(lines: list[str], rough: str, streamer: str, lang: str, names: list[str]) -> list[str]:
+    """Правит ошибки распознавания. Если нейросеть сочинила своё, оставляем как было."""
+    r, _ = ask("pravka", {"streamer": streamer, "lang": lang, "names": names, "lines": [{"id": i, "text": t} for i, t in enumerate(lines)], "rough": rough[:6000]})
+    got = {x["id"]: re.sub(r"\s+", " ", x["text"]).strip() for x in r["lines"]}
+    out = []
+    for i, was in enumerate(lines):
+        now = got.get(i, was)
+        ok = not now or len(norm(was).split()) < 3 or alike(was, now) >= 0.45 or norm(now) in norm(rough) or _part(now, rough)
+        out.append(now if ok else was)
+    return out
+
+
+def _part(text: str, rough: str) -> bool:
+    """Больше половины слов есть в черновой расшифровке: значит, взято оттуда, а не выдумано."""
+    have, ws = set(norm(rough).split()), [w for w in norm(text).split() if len(w) > 2]
+    return bool(ws) and sum(w in have for w in ws) / len(ws) > 0.5
 
 
 def translate(to: str, streamer: str, lines: list[str], texts: dict) -> dict:

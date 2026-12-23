@@ -1,5 +1,6 @@
 """Субтитры: разбивка слов на короткие строки и файл ASS для ffmpeg."""
 import re
+from difflib import SequenceMatcher
 
 from . import brand, overlays
 
@@ -26,9 +27,10 @@ def phrases(chunks: list[dict], limit: int = 70) -> list[dict]:
     for w in (w for c in chunks for w in c.get("words") or []):
         cur = out[-1] if out else None
         if not cur or cur["text"].endswith((".", "!", "?", "…")) or w["s"] - cur["e"] > 0.7 or len(cur["text"]) + len(w["w"]) >= limit:
-            out.append({"s": w["s"], "e": w["e"], "text": w["w"]})
+            out.append({"s": w["s"], "e": w["e"], "text": w["w"], "words": [w]})
         else:
             cur["text"], cur["e"] = f"{cur['text']} {w['w']}", w["e"]
+            cur["words"].append(w)
     return out
 
 
@@ -41,6 +43,38 @@ def spread(phrase: dict, text: str) -> list[dict]:
         d = (phrase["e"] - phrase["s"]) * (len(p) + 1) / size
         out.append({"s": round(t, 3), "e": round(t + d, 3), "w": p})
         t += d
+    return group(out)
+
+
+def refit(phrase: dict, text: str) -> list[dict]:
+    """Исправленная фраза на том же языке: узнанные слова остаются на своём времени, новые встают между ними."""
+    bare = lambda t: re.sub(r"\W+", "", t.lower()).replace("ё", "е")  # noqa: E731
+    new, old = text.split(), phrase.get("words") or []
+    if not new:
+        return []
+    at: list = [None] * len(new)
+    for a, b, n in SequenceMatcher(None, [bare(w["w"]) for w in old], [bare(w) for w in new], False).get_matching_blocks():
+        for k in range(n):
+            at[b + k] = (old[a + k]["s"], old[a + k]["e"])
+    if not any(at):
+        return spread(phrase, text)
+    out, i = [], 0
+    while i < len(new):
+        if at[i]:
+            out.append({"s": at[i][0], "e": at[i][1], "w": new[i]})
+            i += 1
+            continue
+        j = i
+        while j < len(new) and not at[j]:
+            j += 1
+        lo = out[-1]["e"] if out else phrase["s"]
+        hi = max(lo + 0.05 * (j - i), at[j][0] if j < len(new) else phrase["e"])
+        size, t = sum(len(w) + 1 for w in new[i:j]), lo
+        for w in new[i:j]:
+            d = (hi - lo) * (len(w) + 1) / size
+            out.append({"s": round(t, 3), "e": round(t + d, 3), "w": w})
+            t += d
+        i = j
     return group(out)
 
 

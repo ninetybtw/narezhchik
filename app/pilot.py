@@ -120,6 +120,11 @@ def work(job: dict, ctx: jobs.Ctx) -> None:
             raise media.Cancelled()
         ctx.progress(.05 + .9 * i / len(made), f"Оформляю ролик {i + 1} из {len(made)}")
         st, ch = c["settings"], {"auto": "wait"}
+        if s.get("transcript") == "ready" and tasks.voice_model(s) != transcribe.BEST:
+            try:
+                tasks.refine(s["id"], c["start"], c["end"], ctx)
+            except (media.MediaError, OSError, RuntimeError, ValueError) as e:  # модель не скачалась — останется прежний текст
+                log.warning("Точное распознавание: %s", e)
         text, notes = "", []
         if ai:
             try:
@@ -137,7 +142,14 @@ def work(job: dict, ctx: jobs.Ctx) -> None:
             from . import film
 
             st["follow"] = film.follow(tasks.src_file(s), c["start"], c["end"], tasks.cuts_of(s["id"]))
+        st["tight"] = s.get("kind") != "film"  # в разговоре паузы лишние, в кино они часть сцены
         c = db.update("clips", c["id"], settings=st, auto_note="; ".join(notes) or None, **ch)
+        if ai:
+            try:
+                tasks.tidy_clip(c["id"])
+                c = db.get("clips", c["id"])
+            except (brain.BrainError, media.MediaError) as e:
+                log.warning("Правка субтитров: %s", e)
         todo.append(c)
         if o["translate"] and ai and o["translate"] != tasks.lang_of(s):
             try:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import brand, banners, brain, captions, chat, config, covers, db, faces, film, fon, jobs, learn, live, media, music, notify, render, rules, senses, sounds, story, transcribe
+from . import brand, banners, brain, captions, chat, config, covers, db, faces, film, fon, jobs, learn, live, llm, media, music, notify, render, rules, senses, sounds, story, tight, transcribe
 from .publish import PLATFORMS, PublishError
 
 MISSED_AFTER = 2 * 3600
@@ -86,6 +86,27 @@ def song_of(settings: dict) -> dict | None:
     return m if m and (config.MUSIC / m["file"]).exists() else None
 
 
+def kept(clip: dict) -> list[dict] | None:
+    """Куски, которые останутся без пауз. None — вырезать нечего или не просили."""
+    st = render.merge(render.DEFAULTS, clip["settings"])
+    if not st["tight"]:
+        return None
+    segs = tight.segments(words_of(clip["source_id"]), clip["start"], clip["end"], loudness_of(clip["source_id"]), 60 if int(st["fps"]) == 60 else 30)
+    return segs if segs[-1]["t1"] < clip["end"] - clip["start"] - 0.3 else None
+
+
+def zooms_of(clip: dict, segs: list[dict] | None, pause: tuple | None) -> list[float]:
+    """Приближения во времени ролика, из которого уже вырезаны паузы."""
+    if not segs:
+        return punches(clip, pause)
+    st, song = render.merge(render.DEFAULTS, clip["settings"]), song_of(clip["settings"])
+    if song and song.get("beats") and st["music"]["beat"]:  # толчки идут за музыкой, а не за записью
+        return punches(tight.clip_of(clip, segs), pause)
+    speed = render.clamp(st["speed"], 0.5, 2)
+    got = [round(t / speed, 2) for t in (tight.place(clip["start"] + x * speed, segs) for x in _sharp(clip)) if t is not None]
+    return music.on_beat(got, song["beats"], st["music"]["start"]) if song and song.get("beats") else got
+
+
 def cuts_of(id: str) -> list[float]:
     p = src_dir(id) / "cuts.json"
     return json.loads(p.read_text("utf-8")) if p.exists() else []
@@ -137,6 +158,31 @@ def _sharp(clip: dict) -> list[float]:
         if 0.5 < t < (b - a) / speed - 2 and all(abs(t - o) > 4 for o in out):
             out.append(round(float(max(0, t - 0.2)), 2))
     return sorted(out)
+
+
+def voice_model(s: dict) -> str:
+    """Для коротких кусков, скачанных разведкой, хватает терпения на лучшую модель. Самые лёгкие — значит, просили скорость."""
+    mine = db.setting("whisper_model", "small")
+    return transcribe.BEST if s.get("map") and mine not in ("tiny", "base") else mine
+
+
+def refine(id: str, start: float, end: float, ctx: jobs.Ctx | None = None) -> None:
+    """Распознаёт кусок записи заново лучшей моделью и вставляет слова на место прежних."""
+    s = db.get("sources", id)
+    a, b = max(0.0, start - 3), min(s["duration"], end + 3)
+    tmp = src_dir(id) / f"refine{int(a * 10)}.wav"
+    try:
+        media.run_ffmpeg(["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(src_file(s)), "-map", "0:a:0", *media.IN_TIME, "-ac", "1", "-ar", "16000", str(tmp)])
+        got = transcribe.words(tmp, b - a, transcribe.BEST, lang_of(s), None, ctx.cancelled if ctx else None, " ".join(streamer_of(s).get("words") or []))
+    finally:
+        tmp.unlink(missing_ok=True)
+    got = [{**w, "s": round(w["s"] + a, 2), "e": round(w["e"] + a, 2)} for w in got]
+    old = words_of(id)
+    inside = [w for w in old if a <= w["s"] < b]
+    if not got:
+        return
+    new = transcribe.fill(got, inside, a, b)
+    (src_dir(id) / "words.json").write_text(json.dumps([w for w in old if w["s"] < a] + new + [w for w in old if w["s"] >= b], ensure_ascii=False), "utf-8")
 
 
 def bad_words() -> tuple[str, ...]:
@@ -476,11 +522,14 @@ def transcribe_job(job: dict, ctx: jobs.Ctx) -> None:
         raise media.MediaError("В видео нет звука")
     db.update("sources", id, transcript="running", transcript_error=None)
     ctx.progress(0, "Загружаю модель речи (первый раз — из интернета)")
-    words = transcribe.words(src_file(s), s["duration"], db.setting("whisper_model", "small"), lang_choice(s),
+    words = transcribe.words(src_file(s), s["duration"], voice_model(s), lang_choice(s),
                              lambda p: ctx.progress(p, "Распознаю речь"), ctx.cancelled, " ".join(streamer_of(s).get("words") or []),
                              lambda x: db.update("sources", id, heard=x))
     if not db.get("sources", id):
         return
+    rough = src_dir(id) / "rough.json"
+    if rough.exists() and llm.line("pravka"):  # лучшая модель пропускает тихое, например озвучку донатов. Мусор потом уберёт правка
+        words = transcribe.fill(words, json.loads(rough.read_text("utf-8")), 0, s["duration"])
     (src_dir(id) / "words.json").write_text(json.dumps(words, ensure_ascii=False), "utf-8")
     if s.get("found"):  # моменты нашла разведка, меняем только текст: теперь он точный
         out = [{**m, "text": " ".join(w["w"] for w in words if m["start"] <= w["s"] < m["end"])[:160]} for m in db.get("sources", id)["moments"]]
@@ -519,12 +568,23 @@ def render_job(job: dict, ctx: jobs.Ctx) -> None:
         raise media.MediaError("Логотип удалён. Выбери другой или убери его")
     db.update("clips", clip["id"], status="rendering", error=None)
     ctx.progress(0, "Собираю ролик")
-    zooms = punches(clip, render.timeline(clip, banner, words_of(source["id"]), source)[1]) if st["punch"]["on"] else []
-    clean = render.render(clip, source, src_file(source), banner, banner_file(banner) if banner else None, clip_chunks(clip),
-                          clip_file(clip["id"]), lambda p: ctx.progress(p, "Собираю ролик"), ctx.cancelled,
-                          words_of(source["id"]), fon_file(back) if back else None, bad_words(), bool(back and back["kind"] == "gen"),
-                          zooms, None, config.MUSIC / song["file"] if song else None,
-                          logo, db.setting("quality") == "best", covers.of(clip) if st["cover"]["embed"] else None, cues_of(st, zooms))
+    words, lines, path, segs, glued = words_of(source["id"]), clip_chunks(clip), src_file(source), kept(clip), None
+    real, origin_, cover = clip, source, covers.of(clip) if st["cover"]["embed"] else None
+    if segs:
+        glued = config.CLIPS / f"{clip['id']}.tight.mp4"
+        story.cut(path, [{**g, "kind": "part"} for g in segs], (source["width"], source["height"]), source.get("has_audio"), glued,
+                  on_progress=lambda p: ctx.progress(0.35 * p, "Вырезаю паузы"), cancelled=ctx.cancelled, fps=60 if int(st["fps"]) == 60 else 30)
+        clip, source, path = tight.clip_of(clip, segs), {**tight.source_of(source, segs), "has_audio": True}, glued
+        words, lines = tight.spans(words, segs), tight.spans(lines, segs)
+    zooms = zooms_of(real, segs, render.timeline(clip, banner, words, source)[1]) if st["punch"]["on"] else []
+    try:
+        clean = render.render(clip, source, path, banner, banner_file(banner) if banner else None, lines, clip_file(clip["id"]),
+                              lambda p: ctx.progress(0.35 + 0.65 * p if segs else p, "Собираю ролик"), ctx.cancelled, words, fon_file(back) if back else None, bad_words(),
+                              bool(back and back["kind"] == "gen"), zooms, None, config.MUSIC / song["file"] if song else None, logo, db.setting("quality") == "best", cover, cues_of(st, zooms))
+    finally:
+        if glued:
+            glued.unlink(missing_ok=True)
+    clip, source = real, origin_
     size = clip_file(clip["id"]).stat().st_size
     if not db.update("clips", clip["id"], status="done", rendered_at=time.time(), size=size, clean=clean):
         clip_file(clip["id"]).unlink(missing_ok=True)
@@ -698,12 +758,13 @@ def by_meaning(s: dict, who: dict, rule: str, ctx: jobs.Ctx) -> list[dict]:
     except brain.BrainError as e:
         jobs.log.warning("Поиск по смыслу: %s", e)
         return s["moments"]
-    out = [dict(m) for m in s["moments"]]
+    # балл громкости относительный: самое громкое место всегда 100, даже если это грохот игры
+    out = [{**m, "local": round(0.6 * m["score"])} for m in s["moments"]]
     words = words_of(s["id"])
     for g in got[:20]:
         same = next((m for m in out if min(m["end"], g["end"]) - max(m["start"], g["start"]) > 0.5 * min(m["end"] - m["start"], g["end"] - g["start"])), None)
         if same:  # нашли оба способа: верный признак
-            same.update(hint=g["hint"], local=max(same.get("local", same["score"]), g["score"]), why=[*(same.get("why") or []), "по смыслу"])
+            same.update(hint=g["hint"], local=max(same["score"], g["score"]), why=[*(same.get("why") or []), "по смыслу"])
         else:
             a, b = int(g["start"] / media.HOP), int(g["end"] / media.HOP)
             peak = g["start"] + (int(loud[a:b].argmax()) * media.HOP if len(loud[a:b]) else (g["end"] - g["start"]) / 2)
@@ -854,6 +915,22 @@ def make_covers(id: str, text: str, place: str = "middle", count: int = 4) -> li
     speed = render.clamp(st["speed"], 0.5, 2)
     times = covers.moments(src_file(s), c, c["start"] + loud_peak(c) * speed, count)
     return covers.make(c, s, src_file(s), times, text[:60], place, (fon_file(back), back["kind"] == "gen") if back else None)
+
+
+def tidy_clip(id: str) -> list[dict]:
+    """Просит нейросеть исправить ошибки распознавания в субтитрах ролика."""
+    c = db.get("clips", id)
+    s = db.get("sources", c["source_id"])
+    lines = captions.phrases([x for x in clip_chunks(c) if x["text"] and x["e"] > c["start"] and x["s"] < c["end"]])
+    if not lines:
+        raise media.MediaError("В этом куске речи не нашлось")
+    p, who = src_dir(s["id"]) / "rough.json", streamer_of(s)
+    rough = " ".join(w["w"] for w in (json.loads(p.read_text("utf-8")) if p.exists() else []) if c["start"] - 2 <= w["s"] < c["end"] + 2)
+    got = brain.tidy([x["text"] for x in lines], rough, who.get("name") or s["title"], c.get("lang") or lang_of(s), who.get("words") or [])
+    st = render.merge(render.DEFAULTS, c["settings"])
+    st["captions"]["chunks"] = [x for a, t in zip(lines, got) for x in captions.refit(a, t)]
+    db.update("clips", id, settings=st, **({"status": "draft"} if c["status"] == "done" else {}))
+    return st["captions"]["chunks"]
 
 
 def translate_clip(id: str, to: str) -> dict:

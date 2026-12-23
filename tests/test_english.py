@@ -46,6 +46,42 @@ def test_language_is_detected_once(ears):
     assert [c[0] for c in ears] == ["medium", "medium", "small", "small"]
 
 
+def test_hints_are_not_heard_in_silence():
+    w = lambda t: [{"s": i, "e": i + 1, "w": x} for i, x in enumerate(t.split())]  # noqa: E731
+    say = lambda t: " ".join(x["w"] for x in transcribe.no_echo(w(t), "Строго дигл авп смок"))  # noqa: E731
+    assert say("Строго дигл авп смок привет строго дигл, авп") == "привет"
+    assert say("взял дигл и авп строго дигл") == "взял дигл и авп строго дигл" and say("дигл дигл дигл") == "дигл дигл дигл"
+    assert transcribe.no_echo(w("а б"), "") == w("а б")
+
+
+def test_garbage_from_noise():
+    w = lambda t: [{"s": i, "e": i + 1, "w": x} for i, x in enumerate(t.split())]  # noqa: E731
+    say = lambda t, lang="ru": " ".join(x["w"] for x in transcribe.clean(w(t), lang))  # noqa: E731
+    assert say("полowed на 怎麼 AWP Łо ААААААААААая! стоп.") == "на AWP АААя! стоп."
+    assert say("взял -7 -6 -7 -6 -9 -7 -6 -7 -6 всё") == "взял всё" and say("счёт 13 5 и 2 3") == "счёт 13 5 и 2 3"
+    assert say("¿Qué añade straße", "es") == "¿Qué añade straße" and say("no wayyyyyyy", "en") == "no wayyy"
+
+
+def test_missed_phrase_comes_from_old_text():
+    old = [{"s": 1, "e": 2, "w": "привет"}, {"s": 5, "e": 6, "w": "мусор"}]
+    new = [{"s": 4.5, "e": 5.5, "w": "точно"}, {"s": 5.6, "e": 7, "w": "так"}]
+    assert [x["w"] for x in transcribe.fill(new, old, 0, 8)] == ["привет", "точно", "так"]
+    moved = [{"s": 8, "e": 8.5, "w": "точна"}, {"s": 8.6, "e": 9.5, "w": "так,"}]  # та же фраза, но модель поставила её позже
+    assert [x["w"] for x in transcribe.fill(new, moved, 0, 12)] == ["точно", "так"]
+
+
+def test_refine_replaces_only_its_piece(api, src, monkeypatch):  # noqa: F811
+    f = tasks.src_dir(src["id"]) / "words.json"
+    f.write_text(json.dumps([{"s": float(t), "e": t + .5, "w": f"с{t}"} for t in range(0, 30, 1)]))
+    got = []
+    monkeypatch.setattr(transcribe, "words", lambda p, d, m, *a, **k: got.append((m, round(d))) or [{"s": x + .1, "e": x + .9, "w": "точно"} for x in range(int(d))])
+    c = ok(api.post(f"/api/sources/{src['id']}/clips", json={"moments": [{"start": 10, "end": 15}]}))[0]
+    r = ok(api.post(f"/api/clips/{c['id']}/refine"))
+    assert got == [("large-v3-turbo", 11)] and all(x["text"].startswith("точно") for x in r)
+    ws = json.loads(f.read_text())
+    assert [x["w"] for x in ws[:7]] == [f"с{i}" for i in range(7)] and [x["w"] for x in ws[-12:]] == [f"с{i}" for i in range(18, 30)] and ws == sorted(ws, key=lambda x: x["s"])
+
+
 def test_where_language_comes_from(api, src, ears):  # noqa: F811
     s = lambda: db.get("sources", src["id"])  # noqa: E731
     assert tasks.lang_choice(s()) == "ru"
